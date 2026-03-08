@@ -194,10 +194,61 @@ aibyss-coral-chronicle/
 
 ## Step 4 に入る前の前提条件
 
-- [ ] `uv run pytest -v` が 20 件全 PASS する
+- [ ] `uv run pytest -v` が全 PASS する
 - [ ] `docker compose up -d` で Redis が起動している
 - [ ] C2 起動後に Redis `XADD` したイベントが `GET /timeline` で取得できる
 - [ ] Consumer ログに `appended stream_idx=0` が出る
+
+---
+
+## Step 6 スモークテスト確認コマンド（Windows PowerShell）
+
+> **前提**: Redis・C2・V2 が起動済みで、L2 エミッタを 1 パス実行済みであること。
+
+```powershell
+# L2 エミッタ出力の stream_id を代入
+$sid = "ここに stream_id を貼り付け"
+
+# A/B/C/D: タイムライン 4 件確認
+Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
+```
+
+期待レスポンス:
+```json
+{
+  "events": [
+    { "type": "utterance.final", "stream_idx": 0, "source": "lab-lounge", "ver": "0.1" },
+    { "type": "llm.final",       "stream_idx": 1, "source": "lab-lounge", "ver": "0.1" },
+    { "type": "tts.done",        "stream_idx": 2, "source": "lab-lounge", "ver": "0.1" },
+    { "type": "hud.caption",     "stream_idx": 3, "source": "nautilus-v2","ver": "0.1" }
+  ],
+  "total": 4
+}
+```
+
+```powershell
+# F: 重複排除（1回目 201 / 2回目 409 を確認）
+$body = '{
+  "ver":"0.1","event_id":"fffffff0-0000-4000-8000-000000000001",
+  "ts":"2026-01-01T00:00:00.000Z","stream_id":"dup-test",
+  "session_id":"s1","trace_id":"00000000000000000000000000000001",
+  "type":"utterance.final","source":"lab-lounge","payload":{"text":"dup"}
+}'
+# 1 回目: inserted = True
+Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" `
+  -ContentType "application/json" -Body $body
+# 2 回目: 409 エラーが出れば重複排除 OK
+Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" `
+  -ContentType "application/json" -Body $body
+```
+
+```powershell
+# G: 再起動耐性 (C2 を Ctrl+C → 再起動 → timeline が残ることを確認)
+# C2 再起動後に再度タイムラインを取得して 4 件あれば OK
+Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
+```
+
+**C2 の成功ログ**: `appended event_id=<uuid> stream_idx=<n>` が 4 行出ること。
 
 ---
 
