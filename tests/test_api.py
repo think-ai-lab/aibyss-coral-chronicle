@@ -96,3 +96,19 @@ async def test_timeline_payload_is_dict(client, base_event):
     assert resp.status_code == 200
     payload = resp.json()["events"][0]["payload"]
     assert isinstance(payload, dict)
+
+
+async def test_non_ascii_roundtrip(client, base_event):
+    """日本語テキストが POST → GET /timeline で文字化けせずに返る"""
+    japanese_text = "今日の天気を教えてください。晴れですか？"
+    ev = copy.deepcopy(base_event)
+    ev["event_id"] = str(uuid.uuid4())
+    ev["payload"]["text"] = japanese_text
+
+    resp_post = await client.post("/events", json=ev)
+    assert resp_post.status_code == 201
+
+    resp_get = await client.get("/timeline", params={"stream_id": base_event["stream_id"]})
+    assert resp_get.status_code == 200
+    returned_text = resp_get.json()["events"][0]["payload"]["text"]
+    assert returned_text == japanese_text

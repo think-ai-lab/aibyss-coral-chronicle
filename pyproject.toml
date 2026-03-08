@@ -8,6 +8,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "aiosqlite>=0.20",
     "jsonschema>=4.23",
+    "redis[hiredis]>=5.0",
 ]
 
 [project.optional-dependencies]

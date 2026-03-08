@@ -4,15 +4,14 @@ main.py — Coral Chronicle エントリポイント
 起動:
   uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port 8100
   または
-  C2_API_PORT=8100 uv run python -m coral_chronicle.main
+  uv run python -m coral_chronicle.main
 
-【Step 3 向け拡張ポイント】
-  lifespan に Redis Streams consumer タスクを追加する。
-  consumer も同じ append_event() を呼ぶため、
-  Bus 経由と POST /events 経由で二重計上は発生しない。
+Bus consumer は lifespan のバックグラウンドタスクとして起動する。
+REDIS_URL が設定されていれば自動的に consumer が始動する。
 """
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -20,7 +19,10 @@ import uvicorn
 from fastapi import FastAPI
 
 from .api import router
+from .bus import consume_loop
 from .db import init_db
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -28,18 +30,19 @@ async def lifespan(app: FastAPI):
     # ── 起動時 ────────────────────────────────────────────────────
     await init_db()
 
-    # TODO(Step 3): Redis Streams consumer タスクをここで起動する
-    # task = asyncio.create_task(bus.consume_loop())
+    # Redis Streams Consumer をバックグラウンドで起動する
+    consumer_task = asyncio.create_task(consume_loop(), name="bus-consumer")
+    logger.info("Bus consumer タスク起動")
 
     yield
 
     # ── 終了時 ────────────────────────────────────────────────────
-    # TODO(Step 3): consumer タスクをキャンセルしてクリーンアップする
-    # task.cancel()
-    # try:
-    #     await task
-    # except asyncio.CancelledError:
-    #     pass
+    consumer_task.cancel()
+    try:
+        await consumer_task
+    except asyncio.CancelledError:
+        pass
+    logger.info("Bus consumer タスク停止")
 
 
 app = FastAPI(

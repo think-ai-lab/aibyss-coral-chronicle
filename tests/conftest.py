@@ -22,6 +22,8 @@ def use_temp_db(tmp_path, monkeypatch):
     candidate = here.parents[2] / "aibyss-workspace" / "specs" / "event-envelope-0.1.schema.json"
     if candidate.is_file():
         monkeypatch.setenv("AIBYSS_SCHEMA_PATH", str(candidate))
+    # REDIS_URL を空にして Bus consumer を無効化（テストは Redis 不要）
+    monkeypatch.setenv("REDIS_URL", "")
     yield
 
 

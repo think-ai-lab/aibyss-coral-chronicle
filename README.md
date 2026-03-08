@@ -3,8 +3,9 @@
 A.I.byss Suite の「歴史書」。Event Bus から購読したイベントを append-only RAW store に保存し、タイムライン取得・意味検索・分析の基盤を提供する。
 
 > **Walking Skeleton 実装状況**:
-> Step 2 完了 -- `POST /events` と `GET /timeline` の最小実装。
-> Redis Streams consumer は **Step 3 で追加予定**（現在は `POST /events` の直接投入のみ動作）。
+> Step 3 完了 -- Redis Streams Consumer 追加済み。
+> `REDIS_URL` を設定して起動すると Bus から自動購読して SQLite に永続化する。
+> `POST /events` はデバッグ / リプレイ用として引き続き利用可能。
 
 ---
 
@@ -48,16 +49,67 @@ cp .env.example .env
 | `C2_DB_PATH` | `./data/c2.db` | SQLite ファイルのパス |
 | `C2_API_PORT` | `8100` | REST API リッスンポート |
 | `AIBYSS_SCHEMA_PATH` | *(自動探索)* | スキーマファイルの絶対パス（省略で兄弟 workspace を探索） |
+| `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL（空文字にすると Consumer 無効化） |
+| `REDIS_STREAM_KEY` | `aibyss:events` | 購読する Redis Stream キー |
+| `REDIS_CONSUMER_GROUP` | `cg-c2` | Consumer Group 名 |
+| `REDIS_CONSUMER_NAME` | `c2-<hostname>-<pid>` | Consumer 名（省略時は自動生成） |
 
 ---
 
 ## 起動
 
+### Step 2 モード（Redis なし・直接 POST のみ）
+
 ```bash
 uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port 8100
 ```
 
+### Step 3 モード（Redis Streams Consumer 有効）
+
+1. aibyss-workspace で Redis を起動する（初回のみ）
+
+```bash
+cd ../aibyss-workspace
+docker compose up -d
+docker compose exec redis redis-cli ping
+# -> PONG
+```
+
+2. `.env` を編集して `REDIS_URL` を設定する（`.env.example` からコピー済みの場合は既定値でOK）
+
+3. C2 を起動する
+
+```bash
+cd ../aibyss-coral-chronicle
+uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port 8100
+```
+
+起動直後のログに以下が出れば Consumer 準備完了:
+
+```
+INFO     coral_chronicle.bus:bus.py:... Consumer Group 'cg-c2' を確認/作成しました
+```
+
 起動後 `http://localhost:8100/docs` で Swagger UI にアクセスできる。
+
+---
+
+## Redis Streams スモークテスト（Step 3）
+
+別ターミナルで Redis に直接イベントを投入し、C2 が自動的に受信して SQLite に永続化することを確認する。
+
+```bash
+# Windows PowerShell の場合はシングルクォートのエスケープが不要なコマンドプロンプトを使う
+cd ../aibyss-workspace
+docker compose exec redis redis-cli XADD aibyss:events "*" event "{\"ver\":\"0.1\",\"event_id\":\"11111111-2222-4333-8444-555555555555\",\"ts\":\"2026-03-08T10:00:00.000Z\",\"stream_id\":\"stream-smoke-001\",\"session_id\":\"sess-001\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"type\":\"utterance.final\",\"source\":\"lab-lounge\",\"payload\":{\"text\":\"smoke-test\"}}"
+```
+
+C2 のログに `appended stream_idx=0` が出ることを確認してから、タイムラインを取得する:
+
+```bash
+curl -s "http://localhost:8100/timeline?stream_id=stream-smoke-001" | python -m json.tool
+# -> {"events": [{"type": "utterance.final", "stream_idx": 0, ...}], "total": 1}
+```
 
 ---
 
@@ -129,22 +181,23 @@ aibyss-coral-chronicle/
       __init__.py
       db.py                # SQLite 操作・append_event・init_db・get_timeline
       api.py               # FastAPI ルーター（POST /events, GET /timeline）
+      bus.py               # Redis Streams Consumer（consume_loop・_process_message）
       main.py              # エントリポイント（lifespan 管理）
   tests/
     conftest.py
     test_db.py
     test_api.py
+    test_bus.py
 ```
 
 ---
 
-## Step 3 に入る前の前提条件
+## Step 4 に入る前の前提条件
 
-- [ ] `uv run pytest -v` が全テスト PASS する
-- [ ] `POST /events` で 201 / 409 が正しく返る
-- [ ] `GET /timeline?stream_id=<id>` で `stream_idx ASC` のレスポンスが返る
-- [ ] `data/c2.db` が正しく生成される
-- [ ] aibyss-workspace の `docker compose up -d` で Redis が起動している（Step 3 で必要）
+- [ ] `uv run pytest -v` が 20 件全 PASS する
+- [ ] `docker compose up -d` で Redis が起動している
+- [ ] C2 起動後に Redis `XADD` したイベントが `GET /timeline` で取得できる
+- [ ] Consumer ログに `appended stream_idx=0` が出る
 
 ---
 

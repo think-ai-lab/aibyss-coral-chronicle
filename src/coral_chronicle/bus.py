@@ -1,0 +1,213 @@
+"""
+bus.py — Redis Streams Consumer
+
+責務:
+  - Consumer Group を起動時に作成する（BUSYGROUP は正常として無視）
+  - XREADGROUP でブロッキング読み取りし、Event Envelope を append_event() に渡す
+  - inserted / duplicate のいずれでも処理完了とみなし XACK する
+  - JSON decode 失敗・schema 不正は error ログ + XACK（poison pill 回避）
+
+【Redis Streams メッセージ規約 (v0.1)】
+  XADD <stream_key> * event '<Event Envelope JSON 文字列>'
+  フィールドは "event" の 1 つのみ。値は Event Envelope の JSON 文字列。
+  例:
+    XADD aibyss:events * event '{"ver":"0.1","event_id":"...","type":"utterance.final",...}'
+
+【将来注意】
+  poison pill 的なメッセージは現在 XACK して捨てる。
+  将来は dead-letter / quarantine ストリームへ XADD してから XACK する方式を検討すること。
+  XCLAIM による pending entry の回収（長時間 unacked メッセージの再処理）も未実装。
+"""
+
+import asyncio
+import json
+import logging
+import os
+import socket
+
+import jsonschema
+import redis.asyncio as aioredis
+
+from .db import append_event
+
+logger = logging.getLogger(__name__)
+
+# ─── 設定 ──────────────────────────────────────────────────────────
+
+def _redis_url() -> str:
+    return os.environ.get("REDIS_URL", "redis://localhost:6379")
+
+def _stream_key() -> str:
+    return os.environ.get("REDIS_STREAM_KEY", "aibyss:events")
+
+def _group_name() -> str:
+    return os.environ.get("REDIS_CONSUMER_GROUP", "cg-c2")
+
+def _consumer_name() -> str:
+    default = f"{socket.gethostname()}-{os.getpid()}"
+    return os.environ.get("REDIS_CONSUMER_NAME", default)
+
+
+# ─── Consumer Group 作成 ───────────────────────────────────────────
+
+async def _ensure_consumer_group(client: aioredis.Redis) -> None:
+    """
+    Consumer Group が存在しなければ作成する。
+    MKSTREAM: ストリーム自体も存在しなければ作成する。
+    BUSYGROUP: 既存グループは正常動作なので無視する。
+    """
+    stream = _stream_key()
+    group = _group_name()
+    try:
+        await client.xgroup_create(name=stream, groupname=group, id="0", mkstream=True)
+        logger.info("Consumer Group 作成: stream=%s group=%s", stream, group)
+    except aioredis.ResponseError as exc:
+        if "BUSYGROUP" in str(exc):
+            logger.info("Consumer Group 既存のためスキップ: stream=%s group=%s", stream, group)
+        else:
+            raise
+
+
+# ─── 1 メッセージの処理 ───────────────────────────────────────────
+
+async def _process_message(
+    client: aioredis.Redis,
+    stream: str,
+    group: str,
+    consumer: str,
+    msg_id: bytes,
+    fields: dict[bytes, bytes],
+) -> None:
+    """
+    1 件のメッセージを処理し、成功・失敗問わず XACK する。
+
+    異常系の方針:
+      - JSON decode 失敗  → error log + XACK（poison pill 回避）
+      - schema 不正        → error log + XACK（poison pill 回避）
+      - append_event 失敗  → error log + XACK（同上）
+      TODO: 将来は dead-letter ストリームへ退避してから XACK する。
+    """
+    raw_value = fields.get(b"event")
+    if raw_value is None:
+        logger.error(
+            "メッセージに 'event' フィールドがありません: msg_id=%s fields=%s",
+            msg_id,
+            list(fields.keys()),
+        )
+        await client.xack(stream, group, msg_id)
+        return
+
+    # JSON decode
+    try:
+        event = json.loads(raw_value.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.error(
+            "JSON decode 失敗（破棄）: msg_id=%s error=%s",
+            msg_id,
+            exc,
+        )
+        await client.xack(stream, group, msg_id)
+        return
+
+    # append_event（内部でスキーマ検証 + insert）
+    try:
+        result = await append_event(event)
+    except jsonschema.ValidationError as exc:
+        logger.error(
+            "schema 不正（破棄）: msg_id=%s event_id=%s error=%s",
+            msg_id,
+            event.get("event_id", "?"),
+            exc.message,
+        )
+        await client.xack(stream, group, msg_id)
+        return
+    except Exception as exc:
+        logger.error(
+            "append_event 失敗（破棄）: msg_id=%s event_id=%s error=%s",
+            msg_id,
+            event.get("event_id", "?"),
+            exc,
+        )
+        await client.xack(stream, group, msg_id)
+        return
+
+    if result["inserted"]:
+        logger.info(
+            "appended: event_id=%s type=%s stream_id=%s stream_idx=%s",
+            result["event_id"],
+            event.get("type"),
+            result["stream_id"],
+            result["stream_idx"],
+        )
+    else:
+        logger.info(
+            "duplicate skipped: event_id=%s stream_id=%s",
+            result["event_id"],
+            result["stream_id"],
+        )
+
+    await client.xack(stream, group, msg_id)
+    logger.debug("XACK: msg_id=%s", msg_id)
+
+
+# ─── Consumer ループ ────────────────────────────────────────────────
+
+async def consume_loop() -> None:
+    """
+    Redis Streams を XREADGROUP でブロッキング読み取りし続けるループ。
+    CancelledError を受けたらクリーンアップして終了する。
+
+    REDIS_URL が空文字の場合は Consumer を起動せずに即座に終了する
+    （テスト環境 / Redis 未使用時の無害スキップ）。
+    """
+    redis_url = _redis_url()
+    if not redis_url:
+        logger.info("REDIS_URL 未設定のため Bus consumer をスキップします")
+        return
+
+    stream = _stream_key()
+    group = _group_name()
+    consumer = _consumer_name()
+
+    client: aioredis.Redis = aioredis.from_url(
+        _redis_url(),
+        decode_responses=False,  # bytes のまま受け取る（JSON decode は自前で行う）
+    )
+
+    try:
+        await _ensure_consumer_group(client)
+        logger.info(
+            "Consumer ループ開始: stream=%s group=%s consumer=%s",
+            stream,
+            group,
+            consumer,
+        )
+
+        while True:
+            # block=2000 ms で最大 10 件ずつ読み取る
+            # タイムアウト時は None が返るので continue する
+            try:
+                response = await client.xreadgroup(
+                    groupname=group,
+                    consumername=consumer,
+                    streams={stream: ">"},
+                    count=10,
+                    block=2000,
+                )
+            except aioredis.RedisError as exc:
+                logger.error("XREADGROUP エラー（リトライ待機 1s）: %s", exc)
+                await asyncio.sleep(1)
+                continue
+
+            if not response:
+                # block タイムアウト: 新着なし → ループ継続
+                continue
+
+            for _stream_name, messages in response:
+                for msg_id, fields in messages:
+                    await _process_message(client, stream, group, consumer, msg_id, fields)
+
+    except asyncio.CancelledError:
+        logger.info("Consumer ループ停止: stream=%s group=%s consumer=%s", stream, group, consumer)
+    finally:
+        await client.aclose()
