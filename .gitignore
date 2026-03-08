@@ -205,3 +205,9 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# A.I.byss — Coral Chronicle
+# SQLite DB ファイル（data/.gitkeep はコミット対象）
+data/*.db
+data/*.db-wal
+data/*.db-shm
