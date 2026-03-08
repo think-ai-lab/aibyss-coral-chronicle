@@ -151,3 +151,83 @@ async def test_process_message_missing_event_field_xack(fake_redis_client):
 
     mock_append.assert_not_awaited()
     fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"5-0")
+
+
+async def test_process_message_japanese_text_roundtrip(fake_redis_client, valid_event):
+    """日本語 payload を含む Redis メッセージが _process_message → append_event に正しく渡される。
+
+    L2 → Redis → C2 の Unicode 文字化けがないことを検証する。
+    _make_fields() は json.dumps(..., ensure_ascii=False).encode("utf-8") で組み立てるため、
+    これが C2 側の decode("utf-8") + json.loads 経路と正しく対応していることを確認する。
+    """
+    from coral_chronicle import bus
+
+    japanese_text = "今日の天気を教えて"
+    japanese_llm_text = "ダミー応答: 今日の天気を教えて"
+
+    japanese_event = {
+        **valid_event,
+        "payload": {"text": japanese_text, "lang": "ja-JP", "confidence": 0.95},
+    }
+
+    captured_events: list[dict] = []
+
+    async def capture_append(event: dict):
+        captured_events.append(event)
+        return {
+            "inserted": True,
+            "event_id": event["event_id"],
+            "stream_id": event["stream_id"],
+            "stream_idx": 0,
+        }
+
+    with patch.object(bus, "append_event", new=AsyncMock(side_effect=capture_append)):
+        await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"10-0",
+            fields=_make_fields(japanese_event),
+        )
+
+    assert len(captured_events) == 1
+    assert captured_events[0]["payload"]["text"] == japanese_text, \
+        "append_event に渡された text が元の日本語と一致しない"
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"10-0")
+
+
+async def test_process_message_llm_final_japanese(fake_redis_client, valid_event):
+    """llm.final の日本語ダミー応答テキストも文字化けしない"""
+    from coral_chronicle import bus
+
+    llm_event = {
+        **valid_event,
+        "type": "llm.final",
+        "payload": {"text": "ダミー応答: 今日の天気を教えて", "model": "dummy-1.0"},
+        "links": [valid_event["event_id"]],
+    }
+
+    captured_events: list[dict] = []
+
+    async def capture_append(event: dict):
+        captured_events.append(event)
+        return {
+            "inserted": True,
+            "event_id": event["event_id"],
+            "stream_id": event["stream_id"],
+            "stream_idx": 1,
+        }
+
+    with patch.object(bus, "append_event", new=AsyncMock(side_effect=capture_append)):
+        await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"11-0",
+            fields=_make_fields(llm_event),
+        )
+
+    assert len(captured_events) == 1
+    assert captured_events[0]["payload"]["text"] == "ダミー応答: 今日の天気を教えて"
