@@ -201,6 +201,54 @@ aibyss-coral-chronicle/
 
 ---
 
+## real E2E での 4 イベント確認（Phase 1〜5 完了後）
+
+Walking Skeleton (Step 6) ではダミーモードで 3 イベントを確認した。  
+Phase 1〜5 (real STT/LLM/TTS) + V2 が起動済みの状態では **4 イベント**が C2 に保存される。
+
+| stream_idx | type | source |
+|-----------|------|--------|
+| 0 | `utterance.final` | `lab-lounge` |
+| 1 | `llm.final` | `lab-lounge` |
+| 2 | `tts.done` | `lab-lounge` |
+| 3 | `hud.caption` | `nautilus-v2` |
+
+### 確認コマンド（PowerShell）
+
+```powershell
+$SID = "<L2 エミッタが表示した stream_id>"
+
+# 4 イベント全件確認
+Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID" | ConvertTo-Json -Depth 5
+
+# 件数だけ確認
+(Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID").total   # -> 4
+
+# タイプ一覧を表示
+(Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID").events |
+  Select-Object stream_idx, type, source | Format-Table
+```
+
+### 重複 event_id の確認（再起動後の保持含む）
+
+```powershell
+# 同じ event_id を 2 回送って 409 を確認
+$body = '{"ver":"0.1","event_id":"fffffff0-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","stream_id":"dup-test","session_id":"s1","trace_id":"00000000000000000000000000000001","type":"utterance.final","source":"lab-lounge","payload":{"text":"dup"}}'
+Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" -ContentType "application/json" -Body $body
+# -> {"inserted": true, "event_id": "...", "stream_idx": 0}   (201)
+
+Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" -ContentType "application/json" -Body $body
+# -> 409 エラー
+
+# C2 再起動後もデータが残ることを確認（Ctrl+C → 再起動後に再実行）
+Invoke-RestMethod "http://localhost:8100/timeline?stream_id=dup-test" |
+  Select-Object -ExpandProperty total   # -> 1
+```
+
+> 詳細な real E2E 手順は [`aibyss-workspace/docs/plan/real-e2e.md`](../aibyss-workspace/docs/plan/real-e2e.md) を参照。
+
+---
+
 ## Step 6 スモークテスト確認コマンド（Windows PowerShell）
 
 > **前提**: Redis・C2・V2 が起動済みで、L2 エミッタを 1 パス実行済みであること。
