@@ -1,11 +1,13 @@
 # aibyss-coral-chronicle (C2)
 
-A.I.byss Suite の「歴史書」。Event Bus から購読したイベントを append-only RAW store に保存し、タイムライン取得・意味検索・分析の基盤を提供する。
+A.I.byss Suite の「歴史書」。Event Bus から購読したイベントを append-only RAW store に保存し、タイムライン取得・意味検索 (semantic search)・会話メモリ (RAG) の基盤を提供する。
 
-> **Walking Skeleton 実装状況**:
-> Step 3 完了 -- Redis Streams Consumer 追加済み。
-> `REDIS_URL` を設定して起動すると Bus から自動購読して SQLite に永続化する。
-> `POST /events` はデバッグ / リプレイ用として引き続き利用可能。
+> **実装状況** (2026-04-12):
+> - Walking Skeleton (Step 2-3) 完了
+> - Sprint Axis B Block 4-5: `/retrieve` (LIKE 検索) + `/retrieve/recent` (時系列リコール) 実装済み
+> - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み
+> - Follow-up 1-7: モデル切替 .env 対応、TD-5〜8 修正、ログ改善 完了
+> - テスト: **121 passed**
 
 ---
 
@@ -40,6 +42,7 @@ uv sync --extra dev
 ```bash
 cp .env.example .env
 # 必要に応じて .env を編集する（既定値のまま動作する）
+# Voyage AI の意味検索を有効にするには VOYAGE_API_KEY を設定する
 ```
 
 主要変数:
@@ -52,109 +55,125 @@ cp .env.example .env
 | `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL（空文字にすると Consumer 無効化） |
 | `REDIS_STREAM_KEY` | `aibyss:events` | 購読する Redis Stream キー |
 | `REDIS_CONSUMER_GROUP` | `cg-c2` | Consumer Group 名 |
-| `REDIS_CONSUMER_NAME` | `c2-<hostname>-<pid>` | Consumer 名（省略時は自動生成） |
+| `VOYAGE_API_KEY` | *(空)* | Voyage AI API キー (意味検索に必須、未設定時は LIKE fallback) |
+| `C2_EMBEDDING_MODEL` | `voyage-4-large` | 使用する Voyage モデル名 |
+| `C2_EMBEDDING_DIM` | *(自動)* | 次元の明示上書き (省略時はモデルから自動解決) |
+| `C2_EMBED_ENABLED` | `true` | Embedding Deriver を起動するか |
+
+> 全変数の詳細は `.env.example` を参照。
 
 ---
 
 ## 起動
 
-### Step 2 モード（Redis なし・直接 POST のみ）
+### 本番プロファイル (port 8100, c2.db)
+
+```powershell
+.\scripts\run_prod.ps1
+```
+
+### 開発プロファイル (port 8101, c2-dev.db, aibyss:events-dev)
+
+```powershell
+.\scripts\run_dev.ps1
+```
+
+> 本番と開発は並行起動可能。`.env` (base) + `.env.dev` (overlay) の 2 層構成。
+
+### 手動起動 (uvicorn 直接)
 
 ```bash
 uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port 8100
 ```
 
-### Step 3 モード（Redis Streams Consumer 有効）
-
-1. aibyss-workspace で Redis を起動する（初回のみ）
-
-```bash
-cd ../aibyss-workspace
-docker compose up -d
-docker compose exec redis redis-cli ping
-# -> PONG
+起動直後のログ:
 ```
-
-2. `.env` を編集して `REDIS_URL` を設定する（`.env.example` からコピー済みの場合は既定値でOK）
-
-3. C2 を起動する
-
-```bash
-cd ../aibyss-coral-chronicle
-uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port 8100
-```
-
-起動直後のログに以下が出れば Consumer 準備完了:
-
-```
-INFO     coral_chronicle.bus:bus.py:... Consumer Group 'cg-c2' を確認/作成しました
-```
-
-起動後 `http://localhost:8100/docs` で Swagger UI にアクセスできる。
-
----
-
-## Redis Streams スモークテスト（Step 3）
-
-別ターミナルで Redis に直接イベントを投入し、C2 が自動的に受信して SQLite に永続化することを確認する。
-
-```bash
-# Windows PowerShell の場合はシングルクォートのエスケープが不要なコマンドプロンプトを使う
-cd ../aibyss-workspace
-docker compose exec redis redis-cli XADD aibyss:events "*" event "{\"ver\":\"0.1\",\"event_id\":\"11111111-2222-4333-8444-555555555555\",\"ts\":\"2026-03-08T10:00:00.000Z\",\"stream_id\":\"stream-smoke-001\",\"session_id\":\"sess-001\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"type\":\"utterance.final\",\"source\":\"lab-lounge\",\"payload\":{\"text\":\"smoke-test\"}}"
-```
-
-C2 のログに `appended stream_idx=0` が出ることを確認してから、タイムラインを取得する:
-
-```bash
-curl -s "http://localhost:8100/timeline?stream_id=stream-smoke-001" | python -m json.tool
-# -> {"events": [{"type": "utterance.final", "stream_idx": 0, ...}], "total": 1}
+INFO  coral_chronicle.db: Embedding 設定: model=voyage-4-large dim=1024
+INFO  coral_chronicle.main: Bus consumer タスク起動
+INFO  coral_chronicle.main: Embedding Deriver タスク起動
 ```
 
 ---
 
-## API 確認コマンド（curl 例）
+## REST API
 
-### イベントを1件 append する
+### エンドポイント一覧
 
-```bash
-curl -s -X POST http://localhost:8100/events \
-  -H "Content-Type: application/json" \
-  -d '{
-    "ver": "0.1",
-    "event_id": "a1b2c3d4-0001-4000-8000-aabbccddeeff",
-    "ts": "2026-03-08T10:00:00.000Z",
-    "stream_id": "stream-test-001",
-    "session_id": "sess-test-001",
-    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
-    "type": "utterance.final",
-    "source": "lab-lounge",
-    "payload": {"text": "今日の天気を教えて", "confidence": 0.97, "lang": "ja-JP", "duration_ms": 1400}
-  }' | python -m json.tool
-# -> {"inserted": true, "event_id": "...", "stream_id": "...", "stream_idx": 0}
+| メソッド | パス | 説明 |
+|---------|------|------|
+| `POST /events` | Event Envelope を 1 件 append (補助入口) |
+| `GET /timeline` | stream_idx ASC でイベント一覧を返す |
+| `GET /retrieve` | RAG 用の意味検索 (v0.2: sqlite-vec + voyage、fallback: LIKE) |
+| `GET /retrieve/recent` | 会話履歴の時系列取得 (直近 N 件) |
+
+### GET /retrieve (意味検索)
+
+```
+GET /retrieve?q=東京の天気&k=5&stream_id=xxx&exclude_event_ids=uuid1,uuid2
+
+Response 200:
+{
+  "results": [
+    {"event_id": "...", "type": "utterance.final", "ts": "...", "stream_id": "...", "score": 0.87, "excerpt": "..."},
+    ...
+  ],
+  "timed_out": false,
+  "elapsed_ms": 350,
+  "search_mode": "semantic"    // "semantic" | "like" (fallback)
+}
 ```
 
-### 重複 event_id を送って 409 を確認する
+- **Voyage API 不通時**: 自動的に LIKE 検索へ fallback (`search_mode: "like"`)
+- **検索対象**: `utterance.final` + `llm.final` のみ
+- **excerpt**: llm.final の JSON payload は `response` フィールドを自動抽出 (`extract_response_text`)
 
-```bash
-# 同じリクエストをもう1度送る -> 409
-curl -s -o /dev/null -w "%{http_code}" -X POST http://localhost:8100/events \
-  -H "Content-Type: application/json" \
-  -d '{"ver":"0.1","event_id":"a1b2c3d4-0001-4000-8000-aabbccddeeff","ts":"2026-03-08T10:00:00.000Z","stream_id":"stream-test-001","session_id":"sess-test-001","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","type":"utterance.final","source":"lab-lounge","payload":{}}'
+### GET /retrieve/recent (時系列)
+
+```
+GET /retrieve/recent?k=10&stream_id=xxx
+
+Response 200:
+{
+  "results": [...],
+  "search_mode": "recent"
+}
 ```
 
-### タイムライン取得
+- `stream_id` 指定時: そのストリーム内の直近 N 件
+- `stream_id` 未指定時: 全ストリーム横断 (セッションまたぎメモリ)
 
-```bash
-curl -s "http://localhost:8100/timeline?stream_id=stream-test-001" | python -m json.tool
-# -> {"events": [...], "total": 1}
+---
+
+## 既存データのバックフィル (reindex.py)
+
+Voyage AI で既存 raw_events の embedding を生成する CLI:
+
+```powershell
+# 未処理のみ (default)
+uv run python -m scripts.reindex
+
+# dev プロファイル
+uv run python -m scripts.reindex --env .env.dev
+
+# 全件再生成 (--force)
+uv run python -m scripts.reindex --force
+
+# 特定日以降のみ
+uv run python -m scripts.reindex --since 2026-04-01
 ```
 
-### type でフィルタしてタイムライン取得
+### Embedding モデル変更
+
+`.env` で `C2_EMBEDDING_MODEL` を書き換えて C2 を再起動するだけ:
 
 ```bash
-curl -s "http://localhost:8100/timeline?stream_id=stream-test-001&types=utterance.final,llm.final" \
-  | python -m json.tool
+# 1. .env 編集 (例: voyage-4-large → voyage-3-lite)
+C2_EMBEDDING_MODEL=voyage-3-lite
+
+# 2. C2 再起動 → raw_events_vec が自動リビルド
+
+# 3. 既存データを新モデルで再生成
+uv run python -m scripts.reindex
 ```
 
 ---
@@ -163,7 +182,20 @@ curl -s "http://localhost:8100/timeline?stream_id=stream-test-001&types=utteranc
 
 ```bash
 uv run pytest -v
+# 121 passed (2026-04-12 時点)
 ```
+
+テスト内訳:
+
+| ファイル | テスト数 | 内容 |
+|---------|-------:|------|
+| test_api.py | 30 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback) |
+| test_bus.py | 11 | Redis Consumer + embedding enqueue hook |
+| test_db.py | 29 | SQLite 操作 + embeddings + semantic 検索 + dim 動的解決 |
+| test_embedder.py | 16 | Deriver queue + batch 処理 + JSON 抽出 |
+| test_embedder_client.py | 16 | Voyage API httpx ラッパー |
+| test_log_setup.py | 13 | ログ設定 |
+| test_reindex.py | 6 | reindex CLI (skip/force/since/JSON 抽出) |
 
 ---
 
@@ -171,145 +203,80 @@ uv run pytest -v
 
 ```
 aibyss-coral-chronicle/
-  .env.example
-  .gitignore
+  .env.example / .env.dev.example
   pyproject.toml
+  scripts/
+    run_prod.ps1             # 本番起動スクリプト
+    run_dev.ps1              # 開発起動スクリプト
+    reindex.py               # Embedding バックフィル CLI
   data/
-    .gitkeep               # c2.db はここに生成（.gitignore 対象）
+    .gitkeep                 # c2.db / c2-dev.db はここに生成 (.gitignore)
+  logs/
+    .gitkeep                 # ログファイル (.gitignore)
   src/
     coral_chronicle/
       __init__.py
-      db.py                # SQLite 操作・append_event・init_db・get_timeline
-      api.py               # FastAPI ルーター（POST /events, GET /timeline）
-      bus.py               # Redis Streams Consumer（consume_loop・_process_message）
-      main.py              # エントリポイント（lifespan 管理）
+      db.py                  # SQLite 操作・append_event・search (LIKE/semantic)・embedding
+      api.py                 # FastAPI ルーター (events/timeline/retrieve/retrieve/recent)
+      bus.py                 # Redis Streams Consumer + embedding enqueue hook
+      main.py                # エントリポイント (lifespan: consumer + deriver 管理)
+      embedder.py            # Embedding Deriver (asyncio.Queue + background task)
+      embedder_client.py     # Voyage AI httpx async ラッパー
+      log_setup.py           # ログ設定
   tests/
     conftest.py
-    test_db.py
-    test_api.py
-    test_bus.py
+    test_db.py / test_api.py / test_bus.py
+    test_embedder.py / test_embedder_client.py
+    test_reindex.py / test_log_setup.py
 ```
 
 ---
 
-## Step 4 に入る前の前提条件
+## アーキテクチャ
 
-- [ ] `uv run pytest -v` が全 PASS する
-- [ ] `docker compose up -d` で Redis が起動している
-- [ ] C2 起動後に Redis `XADD` したイベントが `GET /timeline` で取得できる
-- [ ] Consumer ログに `appended stream_idx=0` が出る
+```
+L2 / V2 ──(Redis Streams)──► bus.py (Consumer)
+                                  │
+                                  ├─► append_event() → raw_events (SQLite)
+                                  │
+                                  └─► enqueue_for_embedding() → asyncio.Queue
+                                                                    │
+                                                                    ▼
+                                                          embedder.py (Deriver)
+                                                                    │
+                                                          ├─► Voyage API (httpx)
+                                                          │
+                                                          └─► embeddings + raw_events_vec
+
+L2 ──(HTTP GET)──► api.py
+                      │
+                      ├─► /retrieve      → embed query → sqlite-vec K-NN → (fallback: LIKE)
+                      ├─► /retrieve/recent → raw_events ORDER BY ts DESC
+                      └─► /timeline       → raw_events ORDER BY stream_idx ASC
+```
+
+### 2 層データモデル
+
+| Layer | テーブル | 可変性 |
+|-------|---------|--------|
+| **Layer 1 (正史)** | `raw_events` | append-only / 不変 |
+| **Layer 2 (派生)** | `embeddings` / `raw_events_vec` | 再生成可能 (`reindex.py`) |
+
+`raw_events` は唯一の真実源。embedding は常に `reindex.py --force` で再生成できる。
 
 ---
 
-## real E2E での 4 イベント確認（Phase 1〜5 完了後）
-
-Walking Skeleton (Step 6) ではダミーモードで 3 イベントを確認した。  
-Phase 1〜5 (real STT/LLM/TTS) + V2 が起動済みの状態では **4 イベント**が C2 に保存される。
-
-| stream_idx | type | source |
-|-----------|------|--------|
-| 0 | `utterance.final` | `lab-lounge` |
-| 1 | `llm.final` | `lab-lounge` |
-| 2 | `tts.done` | `lab-lounge` |
-| 3 | `hud.caption` | `nautilus-v2` |
-
-### 確認コマンド（PowerShell）
-
-```powershell
-$SID = "<L2 エミッタが表示した stream_id>"
-
-# 4 イベント全件確認
-Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID" | ConvertTo-Json -Depth 5
-
-# 件数だけ確認
-(Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID").total   # -> 4
-
-# タイプ一覧を表示
-(Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$SID").events |
-  Select-Object stream_idx, type, source | Format-Table
-```
-
-### 重複 event_id の確認（再起動後の保持含む）
-
-```powershell
-# 同じ event_id を 2 回送って 409 を確認
-$body = '{"ver":"0.1","event_id":"fffffff0-0000-4000-8000-000000000001","ts":"2026-01-01T00:00:00.000Z","stream_id":"dup-test","session_id":"s1","trace_id":"00000000000000000000000000000001","type":"utterance.final","source":"lab-lounge","payload":{"text":"dup"}}'
-Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" -ContentType "application/json" -Body $body
-# -> {"inserted": true, "event_id": "...", "stream_idx": 0}   (201)
-
-Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" -ContentType "application/json" -Body $body
-# -> 409 エラー
-
-# C2 再起動後もデータが残ることを確認（Ctrl+C → 再起動後に再実行）
-Invoke-RestMethod "http://localhost:8100/timeline?stream_id=dup-test" |
-  Select-Object -ExpandProperty total   # -> 1
-```
-
-> 詳細な real E2E 手順は [`aibyss-workspace/docs/plan/real-e2e.md`](../aibyss-workspace/docs/plan/real-e2e.md) を参照。
-
----
-
-## Step 6 スモークテスト確認コマンド（Windows PowerShell）
-
-> **前提**: Redis・C2・V2 が起動済みで、L2 エミッタを 1 パス実行済みであること。
-
-```powershell
-# L2 エミッタ出力の stream_id を代入
-$sid = "ここに stream_id を貼り付け"
-
-# A/B/C/D: タイムライン 4 件確認
-Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
-```
-
-期待レスポンス:
-```json
-{
-  "events": [
-    { "type": "utterance.final", "stream_idx": 0, "source": "lab-lounge", "ver": "0.1" },
-    { "type": "llm.final",       "stream_idx": 1, "source": "lab-lounge", "ver": "0.1" },
-    { "type": "tts.done",        "stream_idx": 2, "source": "lab-lounge", "ver": "0.1" },
-    { "type": "hud.caption",     "stream_idx": 3, "source": "nautilus-v2","ver": "0.1" }
-  ],
-  "total": 4
-}
-```
-
-```powershell
-# F: 重複排除（1回目 201 / 2回目 409 を確認）
-$body = '{
-  "ver":"0.1","event_id":"fffffff0-0000-4000-8000-000000000001",
-  "ts":"2026-01-01T00:00:00.000Z","stream_id":"dup-test",
-  "session_id":"s1","trace_id":"00000000000000000000000000000001",
-  "type":"utterance.final","source":"lab-lounge","payload":{"text":"dup"}
-}'
-# 1 回目: inserted = True
-Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" `
-  -ContentType "application/json" -Body $body
-# 2 回目: 409 エラーが出れば重複排除 OK
-Invoke-RestMethod -Method Post -Uri "http://localhost:8100/events" `
-  -ContentType "application/json" -Body $body
-```
-
-```powershell
-# G: 再起動耐性 (C2 を Ctrl+C → 再起動 → timeline が残ることを確認)
-# C2 再起動後に再度タイムラインを取得して 4 件あれば OK
-Invoke-RestMethod "http://localhost:8100/timeline?stream_id=$sid" | ConvertTo-Json -Depth 5
-```
-
-**C2 の成功ログ**: `appended event_id=<uuid> stream_idx=<n>` が 4 行出ること。
-
----
-
-## 設計概要（詳細は設計ドキュメント参照）
+## 設計ドキュメント
 
 | ドキュメント | 場所 |
 |------------|------|
 | システム全体設計 | `../aibyss-workspace/docs/design/system.md` |
 | C2 詳細設計 | `../aibyss-workspace/docs/design/coral-chronicle.md` |
-| Walking Skeleton 計画 | `../aibyss-workspace/docs/plan/walking-skeleton.md` |
+| L2 retriever 設計 | `../aibyss-workspace/docs/design/lab-lounge-retriever.md` |
 | Event Envelope スキーマ | `../aibyss-workspace/specs/event-envelope-0.1.schema.json` |
 
 **設計契約上の重要事項**:
-- `POST /events` は補助入口（デバッグ/リプレイ用）。通常の永続化は Event Bus 経由（Step 3）。
+- `POST /events` は補助入口（デバッグ/リプレイ用）。通常の永続化は Event Bus 経由。
 - タイムラインのソートは `stream_idx`（`seq` は使わない）。
 - `stream_idx` は C2 の専権フィールド。L2/V2 は Event Envelope に含めない。
+- L2 側は C2 の内部実装を知らない純粋な HTTP クライアント。C2 が LIKE → sqlite-vec → 将来の pgvector に切り替えても L2 は無変更。
