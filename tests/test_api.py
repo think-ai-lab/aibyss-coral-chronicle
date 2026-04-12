@@ -112,3 +112,579 @@ async def test_non_ascii_roundtrip(client, base_event):
     assert resp_get.status_code == 200
     returned_text = resp_get.json()["events"][0]["payload"]["text"]
     assert returned_text == japanese_text
+
+
+# ═══════════════════════════════════════════════════════════════════
+# L2 全 4 イベント型の保存検証 (Sprint Axis B Block 4 / CR-A)
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def test_bubble_update_appears_in_timeline(client, base_event):
+    """bubble.update 型イベントが保存され、GET /timeline で取得できる。"""
+    bubble_event = copy.deepcopy(base_event)
+    bubble_event["event_id"] = str(uuid.uuid4())
+    bubble_event["type"] = "bubble.update"
+    bubble_event["payload"] = {
+        "character": "chisame",
+        "step": "thinking",
+        "text": "考え中……",
+    }
+
+    resp_post = await client.post("/events", json=bubble_event)
+    assert resp_post.status_code == 201
+
+    resp_get = await client.get(
+        "/timeline",
+        params={"stream_id": base_event["stream_id"], "types": "bubble.update"},
+    )
+    assert resp_get.status_code == 200
+    body = resp_get.json()
+    assert body["total"] == 1
+    evt = body["events"][0]
+    assert evt["type"] == "bubble.update"
+    assert evt["payload"]["character"] == "chisame"
+    assert evt["payload"]["step"] == "thinking"
+    assert evt["payload"]["text"] == "考え中……"
+
+
+async def test_all_l2_event_types_persisted(client, base_event):
+    """L2 が発行する 4 型 (utterance.final / llm.final / tts.done / bubble.update)
+    が連続して保存され、stream_idx 0/1/2/3 の順に取得できる。"""
+    event_types_and_payloads = [
+        ("utterance.final", {"text": "ミミ様、今日の天気は？", "lang": "ja-JP", "confidence": 0.95, "duration_ms": 2000}),
+        ("llm.final", {"text": "東京は晴れですわ。", "model": "gpt-5.4", "latency_ms": 1200}),
+        ("tts.done", {"text": "東京は晴れですわ。", "duration_ms": 1800, "voice": "Asumi Ririse", "speaker": "mimi"}),
+        ("bubble.update", {"character": "mimi", "step": "done", "text": "お答えしました！"}),
+    ]
+
+    for event_type, payload in event_types_and_payloads:
+        ev = copy.deepcopy(base_event)
+        ev["event_id"] = str(uuid.uuid4())
+        ev["type"] = event_type
+        ev["payload"] = payload
+        resp = await client.post("/events", json=ev)
+        assert resp.status_code == 201, f"{event_type} の保存に失敗: {resp.json()}"
+
+    resp = await client.get("/timeline", params={"stream_id": base_event["stream_id"]})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total"] == 4
+    events = body["events"]
+
+    # stream_idx が 0/1/2/3 の順
+    for i, evt in enumerate(events):
+        assert evt["stream_idx"] == i
+
+    # type が投入順に一致
+    assert events[0]["type"] == "utterance.final"
+    assert events[1]["type"] == "llm.final"
+    assert events[2]["type"] == "tts.done"
+    assert events[3]["type"] == "bubble.update"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# GET /retrieve (Sprint Axis B Block 4 / CR-D)
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def _post_l2_like_events(client, base_event):
+    """/retrieve テスト用: L2 相当の 4 型イベントを 2 セッション分投入する。
+
+    - utterance/llm が各 2 件、tts/bubble が各 2 件 → 計 8 件。
+    - payload.text の内容で LIKE 検索の効きを検証できるようにする。
+    """
+    events_to_post = [
+        ("utterance.final", "ミミ様、今日の東京の天気を教えてください"),
+        ("llm.final", "東京は晴れですわ、ミミにお任せくださいませ"),
+        ("tts.done", "東京は晴れですわ、ミミにお任せくださいませ"),
+        ("bubble.update", None),  # payload が text を持たない
+        ("utterance.final", "ちさめさん、大阪の天気はどう？"),
+        ("llm.final", "大阪は雨が降っていますね"),
+        ("tts.done", "大阪は雨が降っていますね"),
+        ("bubble.update", None),
+    ]
+
+    for i, (event_type, text) in enumerate(events_to_post):
+        ev = copy.deepcopy(base_event)
+        ev["event_id"] = str(uuid.uuid4())
+        ev["type"] = event_type
+        if event_type == "bubble.update":
+            ev["payload"] = {"character": "mimi", "step": "thinking", "text": "考え中"}
+        else:
+            ev["payload"] = {"text": text, "lang": "ja-JP"}
+        resp = await client.post("/events", json=ev)
+        assert resp.status_code == 201, f"投入失敗 {i}: {resp.json()}"
+
+
+async def test_retrieve_returns_matching_events(client, base_event):
+    """基本検索: '東京' を含む utterance/llm がヒットする。"""
+    await _post_l2_like_events(client, base_event)
+
+    resp = await client.get("/retrieve", params={"q": "東京"})
+    assert resp.status_code == 200
+    body = resp.json()
+
+    assert "results" in body
+    assert "elapsed_ms" in body
+    assert body["timed_out"] is False
+    # 東京 は utterance (1 件) + llm (1 件) = 2 件
+    assert len(body["results"]) == 2
+    for result in body["results"]:
+        assert "東京" in result["excerpt"]
+        assert result["type"] in ("utterance.final", "llm.final")
+        assert result["score"] == 1.0
+
+
+async def test_retrieve_filters_by_type(client, base_event):
+    """utterance.final と llm.final のみが対象。tts.done/bubble.update は返らない。"""
+    await _post_l2_like_events(client, base_event)
+
+    # tts.done の payload には '東京は晴れですわ...' が含まれるが /retrieve は返さない
+    resp = await client.get("/retrieve", params={"q": "晴れですわ"})
+    assert resp.status_code == 200
+    results = resp.json()["results"]
+
+    # llm.final のみヒットする (tts.done は同じテキストを持つが対象外)
+    assert len(results) == 1
+    assert results[0]["type"] == "llm.final"
+
+    # bubble.update の payload.text='考え中' は対象外
+    resp2 = await client.get("/retrieve", params={"q": "考え中"})
+    assert resp2.status_code == 200
+    assert resp2.json()["results"] == []
+
+
+async def test_retrieve_stream_id_filter(client, base_event):
+    """stream_id で絞り込むと、他ストリームのイベントは返らない。"""
+    await _post_l2_like_events(client, base_event)
+
+    # 別ストリームのイベントを投入
+    other_ev = copy.deepcopy(base_event)
+    other_ev["event_id"] = str(uuid.uuid4())
+    other_ev["stream_id"] = "other-stream"
+    other_ev["type"] = "utterance.final"
+    other_ev["payload"] = {"text": "東京タワーはどこ？", "lang": "ja-JP"}
+    await client.post("/events", json=other_ev)
+
+    # stream_id 指定なしだと両方ヒット
+    resp_no_filter = await client.get("/retrieve", params={"q": "東京"})
+    assert len(resp_no_filter.json()["results"]) == 3
+
+    # stream_id=base でフィルタ
+    resp_filter = await client.get(
+        "/retrieve",
+        params={"q": "東京", "stream_id": base_event["stream_id"]},
+    )
+    results = resp_filter.json()["results"]
+    assert len(results) == 2
+    for r in results:
+        assert r["stream_id"] == base_event["stream_id"]
+
+
+async def test_retrieve_k_limit(client, base_event):
+    """k パラメータで件数を絞れる。"""
+    await _post_l2_like_events(client, base_event)
+
+    # '天気' は utterance 2 件 + llm 0 件 = 2 件ヒットのはず
+    resp_all = await client.get("/retrieve", params={"q": "天気"})
+    assert len(resp_all.json()["results"]) == 2
+
+    # k=1 で 1 件に絞る
+    resp_limit = await client.get("/retrieve", params={"q": "天気", "k": 1})
+    assert len(resp_limit.json()["results"]) == 1
+
+
+async def test_retrieve_empty_q_returns_422(client, base_event):
+    """空クエリは FastAPI のバリデーションで 422。"""
+    # FastAPI の Query(min_length=1) が 422 を返す
+    resp = await client.get("/retrieve", params={"q": ""})
+    assert resp.status_code == 422
+
+
+async def test_retrieve_no_q_returns_422(client, base_event):
+    """q パラメータ未指定は 422。"""
+    resp = await client.get("/retrieve")
+    assert resp.status_code == 422
+
+
+# ═══════════════════════════════════════════════════════════════════
+# GET /retrieve exclude_event_ids (Block 5 / Phase 1)
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def test_retrieve_excludes_specified_event_ids(client, base_event):
+    """exclude_event_ids で指定した event_id は結果に含まれない。"""
+    # 同じクエリにヒットする 2 件を投入
+    ev1 = copy.deepcopy(base_event)
+    ev1["event_id"] = str(uuid.uuid4())
+    ev1["type"] = "utterance.final"
+    ev1["payload"] = {"text": "ミミ様、今日の天気を教えて", "lang": "ja-JP"}
+    await client.post("/events", json=ev1)
+
+    ev2 = copy.deepcopy(base_event)
+    ev2["event_id"] = str(uuid.uuid4())
+    ev2["type"] = "llm.final"
+    ev2["payload"] = {"text": "ミミより: 今日の天気は晴れです", "lang": "ja-JP"}
+    await client.post("/events", json=ev2)
+
+    # まず exclude なしで 2 件返ることを確認
+    resp_all = await client.get("/retrieve", params={"q": "天気"})
+    assert len(resp_all.json()["results"]) == 2
+
+    # ev1 を exclude すると 1 件だけ
+    resp_ex = await client.get(
+        "/retrieve",
+        params={"q": "天気", "exclude_event_ids": ev1["event_id"]},
+    )
+    results = resp_ex.json()["results"]
+    assert len(results) == 1
+    assert results[0]["event_id"] == ev2["event_id"]
+
+
+async def test_retrieve_exclude_empty_string_ignored(client, base_event):
+    """exclude_event_ids='' (空文字列) は exclude 無しと同等。"""
+    await _post_l2_like_events(client, base_event)
+
+    resp_no_exclude = await client.get("/retrieve", params={"q": "東京"})
+    resp_empty = await client.get(
+        "/retrieve", params={"q": "東京", "exclude_event_ids": ""}
+    )
+    resp_whitespace = await client.get(
+        "/retrieve", params={"q": "東京", "exclude_event_ids": "  , ,  "}
+    )
+
+    assert resp_no_exclude.status_code == 200
+    assert resp_empty.status_code == 200
+    assert resp_whitespace.status_code == 200
+
+    assert (
+        len(resp_no_exclude.json()["results"])
+        == len(resp_empty.json()["results"])
+        == len(resp_whitespace.json()["results"])
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════
+# GET /retrieve/recent (Block 5 / Phase 1)
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def test_retrieve_recent_returns_stream_events(client, base_event):
+    """基本動作: 同一 stream の utterance/llm を stream_idx DESC で返す。"""
+    await _post_l2_like_events(client, base_event)
+
+    resp = await client.get(
+        "/retrieve/recent",
+        params={"stream_id": base_event["stream_id"]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+
+    assert "results" in body
+    assert "elapsed_ms" in body
+    assert body["timed_out"] is False
+
+    # _post_l2_like_events で投入したのは utterance 2, llm 2, tts 2, bubble 2 = 8 件
+    # そのうち utterance + llm = 4 件が recent の対象
+    results = body["results"]
+    assert len(results) == 4
+    for r in results:
+        assert r["type"] in ("utterance.final", "llm.final")
+        assert r["stream_id"] == base_event["stream_id"]
+        assert r["score"] == 1.0
+
+    # 新しい順 (stream_idx DESC) で並んでいる
+    # _post_l2_like_events の投入順:
+    #   utterance(0) → llm(1) → tts(2) → bubble(3) → utterance(4) → llm(5) → tts(6) → bubble(7)
+    # recent 対象は index 0, 1, 4, 5 なので DESC 順は 5, 4, 1, 0
+    # つまり 「大阪 の llm → 大阪 の utterance → 東京 の llm → 東京 の utterance」 が返る
+    assert "大阪は雨" in results[0]["excerpt"]  # llm #5
+    assert "大阪の天気" in results[1]["excerpt"]  # utterance #4
+    assert "東京は晴れ" in results[2]["excerpt"]  # llm #1
+    assert "東京の天気" in results[3]["excerpt"]  # utterance #0
+
+
+async def test_retrieve_recent_filters_by_type(client, base_event):
+    """tts.done と bubble.update は返らない (utterance.final + llm.final のみ)。"""
+    await _post_l2_like_events(client, base_event)
+
+    resp = await client.get(
+        "/retrieve/recent",
+        params={"stream_id": base_event["stream_id"], "k": 20},
+    )
+    results = resp.json()["results"]
+
+    types = {r["type"] for r in results}
+    assert types == {"utterance.final", "llm.final"}
+    assert "tts.done" not in types
+    assert "bubble.update" not in types
+
+
+async def test_retrieve_recent_without_stream_id_returns_global(client, base_event):
+    """
+    stream_id 未指定時: 全ストリーム横断で直近 N 件を返す (セッションまたぎメモリ)。
+
+    Block 5 で stream_id を任意化。新しい run_loop セッションでも過去セッションの
+    会話を参照できるようにするため、global scope をサポートする。
+    """
+    # 2 つの異なる stream_id にイベントを投入
+    ev1 = copy.deepcopy(base_event)
+    ev1["event_id"] = str(uuid.uuid4())
+    ev1["stream_id"] = "stream-A"
+    ev1["type"] = "utterance.final"
+    ev1["ts"] = "2026-04-11T10:00:00Z"
+    ev1["payload"] = {"text": "stream A の発話", "lang": "ja-JP"}
+    await client.post("/events", json=ev1)
+
+    ev2 = copy.deepcopy(base_event)
+    ev2["event_id"] = str(uuid.uuid4())
+    ev2["stream_id"] = "stream-B"
+    ev2["type"] = "llm.final"
+    ev2["ts"] = "2026-04-11T11:00:00Z"  # ev1 より新しい
+    ev2["payload"] = {"text": "stream B の応答", "model": "test"}
+    await client.post("/events", json=ev2)
+
+    # stream_id 未指定で /retrieve/recent を呼ぶ
+    resp = await client.get("/retrieve/recent", params={"k": 10})
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # 両ストリームのイベントが取得できる
+    assert len(body["results"]) == 2
+    stream_ids = {r["stream_id"] for r in body["results"]}
+    assert stream_ids == {"stream-A", "stream-B"}
+
+    # ts DESC 順: ev2 (11:00) が ev1 (10:00) より先に来る
+    assert body["results"][0]["stream_id"] == "stream-B"
+    assert body["results"][1]["stream_id"] == "stream-A"
+
+
+async def test_retrieve_recent_global_scope_respects_type_filter(client, base_event):
+    """stream_id 未指定 (global) でも type フィルタは有効 (utterance.final/llm.final のみ)。"""
+    events_to_post = [
+        ("utterance.final", {"text": "発話 1", "lang": "ja-JP"}),
+        ("llm.final", {"text": "応答 1", "model": "test"}),
+        ("tts.done", {"text": "発話 1", "duration_ms": 1000}),
+        ("bubble.update", {"character": "mimi", "step": "done", "text": "..."}),
+    ]
+
+    # 全て違う stream_id で投入
+    for i, (event_type, payload) in enumerate(events_to_post):
+        ev = copy.deepcopy(base_event)
+        ev["event_id"] = str(uuid.uuid4())
+        ev["stream_id"] = f"global-test-stream-{i}"
+        ev["type"] = event_type
+        ev["payload"] = payload
+        resp = await client.post("/events", json=ev)
+        assert resp.status_code == 201
+
+    # global scope で retrieve
+    resp = await client.get("/retrieve/recent", params={"k": 10})
+    assert resp.status_code == 200
+    results = resp.json()["results"]
+
+    types = {r["type"] for r in results}
+    # utterance.final + llm.final のみ (tts.done / bubble.update は除外)
+    assert types == {"utterance.final", "llm.final"}
+
+
+async def test_retrieve_recent_empty_stream_returns_empty_list(client, base_event):
+    """該当 stream が空なら空配列を返す (200)。"""
+    resp = await client.get(
+        "/retrieve/recent",
+        params={"stream_id": "nonexistent-stream"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["results"] == []
+    assert body["timed_out"] is False
+
+
+async def test_retrieve_recent_exclude_event_ids(client, base_event):
+    """exclude_event_ids で現ターンの event_id を除外できる (ナルシシスティック RAG 防止)。"""
+    await _post_l2_like_events(client, base_event)
+
+    # まず exclude なしで 4 件返ることを確認
+    resp_all = await client.get(
+        "/retrieve/recent",
+        params={"stream_id": base_event["stream_id"], "k": 20},
+    )
+    all_ids = [r["event_id"] for r in resp_all.json()["results"]]
+    assert len(all_ids) == 4
+
+    # 最新の 2 件 (llm #5 と utterance #4) を exclude
+    exclude_ids = all_ids[:2]
+    resp_ex = await client.get(
+        "/retrieve/recent",
+        params={
+            "stream_id": base_event["stream_id"],
+            "k": 20,
+            "exclude_event_ids": ",".join(exclude_ids),
+        },
+    )
+    remaining = [r["event_id"] for r in resp_ex.json()["results"]]
+    assert len(remaining) == 2
+    assert all(eid not in exclude_ids for eid in remaining)
+
+
+async def test_retrieve_recent_k_limit(client, base_event):
+    """k パラメータで件数を絞れる。"""
+    await _post_l2_like_events(client, base_event)
+
+    # k=2 で 2 件 (最新 2 件のみ)
+    resp = await client.get(
+        "/retrieve/recent",
+        params={"stream_id": base_event["stream_id"], "k": 2},
+    )
+    results = resp.json()["results"]
+    assert len(results) == 2
+    # 最新の 2 件は大阪の llm と utterance
+    assert "大阪" in results[0]["excerpt"]
+    assert "大阪" in results[1]["excerpt"]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# GET /retrieve — Sprint Axis C (v0.2) semantic search + LIKE fallback
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def test_retrieve_fallback_to_like_when_voyage_unset(client, base_event):
+    """
+    conftest の autouse で VOYAGE_API_KEY="" が設定されているため、
+    /retrieve は自動的に LIKE fallback に降格する (既存テストもこの経路で pass している)。
+    search_mode="like" が返ることを確認する。
+    """
+    await _post_l2_like_events(client, base_event)
+
+    resp = await client.get("/retrieve", params={"q": "東京"})
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # fallback 経路であることを確認
+    assert body["search_mode"] == "like"
+    # LIKE 検索の結果 (既存テストと同じ)
+    assert len(body["results"]) == 2
+    for r in body["results"]:
+        assert "東京" in r["excerpt"]
+        assert r["score"] == 1.0
+
+
+async def test_retrieve_semantic_path_uses_embeddings(
+    client, base_event, monkeypatch
+):
+    """
+    Voyage API をモックし、embeddings テーブルに事前投入したベクトルで
+    semantic 検索が通ることを検証する。
+    """
+    from coral_chronicle import api as api_module
+    from coral_chronicle.db import get_embedding_dim, insert_embedding
+
+    # 1) raw_events に 2 件投入
+    ev_close = copy.deepcopy(base_event)
+    ev_close["event_id"] = str(uuid.uuid4())
+    ev_close["type"] = "utterance.final"
+    ev_close["payload"] = {"text": "近いほうの発話", "lang": "ja-JP"}
+    await client.post("/events", json=ev_close)
+
+    ev_far = copy.deepcopy(base_event)
+    ev_far["event_id"] = str(uuid.uuid4())
+    ev_far["type"] = "llm.final"
+    ev_far["payload"] = {"text": "遠いほうの応答", "lang": "ja-JP"}
+    await client.post("/events", json=ev_far)
+
+    # 2) 事前に embeddings を入れる (Voyage を通さず直接)
+    dim = get_embedding_dim()
+    vec_close = [1.0] + [0.0] * (dim - 1)
+    vec_far = [0.0, 1.0] + [0.0] * (dim - 2)
+    await insert_embedding(ev_close["event_id"], vec_close)
+    await insert_embedding(ev_far["event_id"], vec_far)
+
+    # 3) Voyage をモック: クエリは vec_close に近い方向へ
+    async def mock_embed(texts, **kwargs):
+        return [vec_close for _ in texts]
+
+    monkeypatch.setattr(api_module, "embed_batch_voyage", mock_embed)
+
+    # 4) /retrieve 呼び出し
+    resp = await client.get("/retrieve", params={"q": "近い発話を探して", "k": 2})
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # semantic 経路が通っている
+    assert body["search_mode"] == "semantic"
+    assert len(body["results"]) == 2
+
+    # vec_close に近い ev_close が先頭
+    assert body["results"][0]["event_id"] == ev_close["event_id"]
+    assert body["results"][1]["event_id"] == ev_far["event_id"]
+    # スコアが 1.0 ではない (距離ベース)
+    assert body["results"][0]["score"] > body["results"][1]["score"]
+
+
+async def test_retrieve_semantic_zero_falls_back_to_like(
+    client, base_event, monkeypatch
+):
+    """
+    semantic 検索が 0 件を返した場合 (embeddings 未生成など) は LIKE fallback に
+    切り替わる。バックフィル未完了の実運用シナリオを再現する。
+    """
+    from coral_chronicle import api as api_module
+    from coral_chronicle.db import get_embedding_dim
+
+    await _post_l2_like_events(client, base_event)
+
+    # embeddings テーブルは空のまま (insert_embedding を呼ばない)
+    # semantic は 0 件 → fallback
+    async def mock_embed(texts, **kwargs):
+        return [[0.5] * get_embedding_dim() for _ in texts]
+
+    monkeypatch.setattr(api_module, "embed_batch_voyage", mock_embed)
+
+    resp = await client.get("/retrieve", params={"q": "東京"})
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # semantic が 0 件だったので LIKE に fallback
+    assert body["search_mode"] == "like"
+    assert len(body["results"]) == 2  # LIKE がヒットする
+    for r in body["results"]:
+        assert r["score"] == 1.0
+        assert "東京" in r["excerpt"]
+
+
+async def test_retrieve_voyage_error_falls_back_to_like(
+    client, base_event, monkeypatch
+):
+    """Voyage API が VoyageEmbeddingError を投げたら LIKE fallback に降格する。"""
+    from coral_chronicle import api as api_module
+    from coral_chronicle.embedder_client import VoyageEmbeddingError
+
+    await _post_l2_like_events(client, base_event)
+
+    async def mock_embed(texts, **kwargs):
+        raise VoyageEmbeddingError("simulated Voyage outage")
+
+    monkeypatch.setattr(api_module, "embed_batch_voyage", mock_embed)
+
+    resp = await client.get("/retrieve", params={"q": "東京"})
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # fallback 経路
+    assert body["search_mode"] == "like"
+    assert len(body["results"]) == 2
+    for r in body["results"]:
+        assert "東京" in r["excerpt"]
+
+
+async def test_retrieve_recent_search_mode_field(client, base_event):
+    """/retrieve/recent は search_mode='recent' を返す (v0.2 契約で追加)。"""
+    await _post_l2_like_events(client, base_event)
+
+    resp = await client.get(
+        "/retrieve/recent",
+        params={"stream_id": base_event["stream_id"]},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body.get("search_mode") == "recent"

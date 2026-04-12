@@ -139,6 +139,18 @@ async def _process_message(
             result["stream_id"],
             result["stream_idx"],
         )
+        # Sprint Axis C: append 成功時のみ embedding Deriver にキュー投入
+        # enqueue 内部で event_type フィルタ (utterance.final/llm.final のみ)
+        # + C2_EMBED_ENABLED チェックが行われるのでここでは無条件で呼ぶ
+        try:
+            from .embedder import enqueue_for_embedding
+            enqueue_for_embedding(result["event_id"], event.get("type", ""))
+        except Exception as exc:
+            # キュー操作失敗は XACK を止めてはならない (fail-open)
+            logger.warning(
+                "embedding enqueue failed (XACK 継続): event_id=%s error=%s",
+                result["event_id"], exc,
+            )
     else:
         logger.info(
             "duplicate skipped: event_id=%s stream_id=%s",

@@ -231,3 +231,173 @@ async def test_process_message_llm_final_japanese(fake_redis_client, valid_event
 
     assert len(captured_events) == 1
     assert captured_events[0]["payload"]["text"] == "ダミー応答: 今日の天気を教えて"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# bubble.update 保存検証 (Sprint Axis B Block 4 / CR-A)
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def test_consume_loop_stores_bubble_update(fake_redis_client, valid_event):
+    """bubble.update 型イベントが consumer 経由で append_event に渡されて保存される。
+
+    L2 の lab_lounge.events.build_bubble_update と同じ payload 構造で検証する。
+    """
+    from coral_chronicle import bus
+
+    bubble_event = {
+        **valid_event,
+        "event_id": str(uuid.uuid4()),
+        "type": "bubble.update",
+        "payload": {
+            "character": "mimi",
+            "step": "searching",
+            "text": "今お調べ中ですわ…",
+        },
+    }
+
+    captured_events: list[dict] = []
+
+    async def capture_append(event: dict):
+        captured_events.append(event)
+        return {
+            "inserted": True,
+            "event_id": event["event_id"],
+            "stream_id": event["stream_id"],
+            "stream_idx": 0,
+        }
+
+    with patch.object(bus, "append_event", new=AsyncMock(side_effect=capture_append)):
+        await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"20-0",
+            fields=_make_fields(bubble_event),
+        )
+
+    assert len(captured_events) == 1
+    assert captured_events[0]["type"] == "bubble.update"
+    assert captured_events[0]["payload"]["character"] == "mimi"
+    assert captured_events[0]["payload"]["step"] == "searching"
+    assert captured_events[0]["payload"]["text"] == "今お調べ中ですわ…"
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"20-0")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Sprint Axis C: embedding enqueue hook
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def test_process_message_calls_enqueue_on_insert(
+    fake_redis_client, valid_event, monkeypatch
+):
+    """append_event で inserted=True が返ったら enqueue_for_embedding が呼ばれる。"""
+    from coral_chronicle import bus, embedder
+
+    # Deriver を明示的に有効化 (conftest で false にされている)
+    monkeypatch.setenv("C2_EMBED_ENABLED", "true")
+    embedder.reset_queue()
+
+    inserted_result = {
+        "inserted": True,
+        "event_id": valid_event["event_id"],
+        "stream_id": valid_event["stream_id"],
+        "stream_idx": 0,
+    }
+
+    captured_calls: list[tuple[str, str]] = []
+
+    def fake_enqueue(event_id: str, event_type: str) -> None:
+        captured_calls.append((event_id, event_type))
+
+    monkeypatch.setattr(embedder, "enqueue_for_embedding", fake_enqueue)
+
+    with patch.object(bus, "append_event", new=AsyncMock(return_value=inserted_result)):
+        await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"30-0",
+            fields=_make_fields(valid_event),
+        )
+
+    assert len(captured_calls) == 1
+    assert captured_calls[0] == (valid_event["event_id"], "utterance.final")
+    fake_redis_client.xack.assert_awaited_once()
+
+
+async def test_process_message_skips_enqueue_on_duplicate(
+    fake_redis_client, valid_event, monkeypatch
+):
+    """inserted=False (duplicate) のときは enqueue_for_embedding を呼ばない。"""
+    from coral_chronicle import bus, embedder
+
+    monkeypatch.setenv("C2_EMBED_ENABLED", "true")
+    embedder.reset_queue()
+
+    dup_result = {
+        "inserted": False,
+        "event_id": valid_event["event_id"],
+        "stream_id": valid_event["stream_id"],
+        "stream_idx": None,
+    }
+
+    captured_calls: list[tuple[str, str]] = []
+
+    def fake_enqueue(event_id: str, event_type: str) -> None:
+        captured_calls.append((event_id, event_type))
+
+    monkeypatch.setattr(embedder, "enqueue_for_embedding", fake_enqueue)
+
+    with patch.object(bus, "append_event", new=AsyncMock(return_value=dup_result)):
+        await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"31-0",
+            fields=_make_fields(valid_event),
+        )
+
+    # duplicate なので enqueue は 1 度も呼ばれない
+    assert captured_calls == []
+    # XACK は通常通り行われる
+    fake_redis_client.xack.assert_awaited_once()
+
+
+async def test_process_message_enqueue_failure_does_not_stop_xack(
+    fake_redis_client, valid_event, monkeypatch
+):
+    """enqueue_for_embedding で例外が出ても XACK を止めない (fail-open)。"""
+    from coral_chronicle import bus, embedder
+
+    monkeypatch.setenv("C2_EMBED_ENABLED", "true")
+    embedder.reset_queue()
+
+    inserted_result = {
+        "inserted": True,
+        "event_id": valid_event["event_id"],
+        "stream_id": valid_event["stream_id"],
+        "stream_idx": 0,
+    }
+
+    def broken_enqueue(event_id: str, event_type: str) -> None:
+        raise RuntimeError("simulated enqueue failure")
+
+    monkeypatch.setattr(embedder, "enqueue_for_embedding", broken_enqueue)
+
+    with patch.object(bus, "append_event", new=AsyncMock(return_value=inserted_result)):
+        await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"32-0",
+            fields=_make_fields(valid_event),
+        )
+
+    # 例外は握り潰されて XACK は必ず実行される
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"32-0")

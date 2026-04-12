@@ -24,6 +24,14 @@ def use_temp_db(tmp_path, monkeypatch):
         monkeypatch.setenv("AIBYSS_SCHEMA_PATH", str(candidate))
     # REDIS_URL を空にして Bus consumer を無効化（テストは Redis 不要）
     monkeypatch.setenv("REDIS_URL", "")
+    # ログファイル出力を無効化 (テスト中に実ファイルを作らない)
+    monkeypatch.setenv("C2_LOG_TO_FILE", "false")
+    # Sprint Axis C: テスト中は Voyage API を呼ばせない (VOYAGE_API_KEY を空に)
+    # /retrieve は自動的に LIKE fallback に降格する。
+    # semantic 経路をテストするテストは monkeypatch.setattr で embed_batch_voyage を差し替える
+    monkeypatch.setenv("VOYAGE_API_KEY", "")
+    # Deriver もテスト中は自動起動させない (個別テストで手動制御)
+    monkeypatch.setenv("C2_EMBED_ENABLED", "false")
     yield
 
 

@@ -9,6 +9,11 @@ dependencies = [
     "aiosqlite>=0.20",
     "jsonschema>=4.23",
     "redis[hiredis]>=5.0",
+    # Sprint Axis C (v0.2 意味検索):
+    "httpx>=0.27",              # Voyage API 呼び出し用 (dev → main へ昇格)
+    "sqlite-vec>=0.1.6",        # ベクトル検索エンジン (SQLite 拡張)
+    "numpy>=1.26",              # vector BLOB の pack/unpack
+    "python-dotenv>=1.0",       # scripts/reindex.py が .env を直接ロードするため
 ]
 
 [project.optional-dependencies]
