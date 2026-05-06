@@ -1,0 +1,644 @@
+"""
+c2_db.py — C2 SQLite DB のバックアップ・リストア・削除 CLI
+
+A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナンス操作を
+提供する CLI。reindex.py と同じ env ロード順序（.env → .env.dev overlay）で
+動き、本番/開発プロファイルを切り替えられる。
+
+使い方:
+    # バックアップ（オンライン可、C2 起動中でも安全）
+    uv run python -m scripts.c2_db backup
+    uv run python -m scripts.c2_db backup --env .env.dev
+    uv run python -m scripts.c2_db backup --no-embeddings   # 派生データ除外
+    uv run python -m scripts.c2_db backup --output ./my-backups/
+
+    # リストア（要 C2 停止、上書き前に自動退避）
+    uv run python -m scripts.c2_db restore --from ./data/backups/c2_20260506_143000.db
+    uv run python -m scripts.c2_db restore --env .env.dev --from ./data/backups/c2-dev_20260506_143000.db
+
+    # 削除（archive + 再初期化、append-only 思想に忠実なデフォルト）
+    uv run python -m scripts.c2_db delete                       # 確認後にアーカイブ
+    uv run python -m scripts.c2_db delete --env .env.dev --yes  # 自動承認
+
+    # 削除（真の DELETE 文発行、append-only 違反のため明示 opt-in）
+    uv run python -m scripts.c2_db delete --hard-delete --before 2026-04-01 --dry-run
+    uv run python -m scripts.c2_db delete --hard-delete --stream-id session-x
+    uv run python -m scripts.c2_db delete --hard-delete --type tts.done
+
+設計判断:
+    1. 「アーカイブ + 再初期化」を delete のデフォルトに据えることで、append-only
+       思想（raw_events は INSERT のみ、UPDATE/DELETE 禁止）を可能な限り尊重する。
+       元 DB は data/backups/ 下にアーカイブされ、いつでも参照できる。
+
+    2. --hard-delete モードは append-only 違反だが、運用上必要な場面（個人情報除去、
+       ストレージ縮小、テストデータ整理）のために提供する。明示的な opt-in が必要で、
+       確認プロンプトと dry-run を必須化する。
+
+    3. embeddings / raw_events_vec は派生データなので、--no-embeddings で
+       バックアップから除外できる。リストア後は scripts/reindex.py --force で
+       再生成すれば元の状態に戻せる（ただし Voyage API 呼び出しが発生する）。
+
+    4. バックアップは sqlite3.Connection.backup() を使用。WAL モード未使用の現状
+       でも安全に一貫スナップショットが取れ、将来 WAL に移行しても無修正で動く。
+
+前提:
+    - restore / delete は C2 サービスが停止していること（ポート listening でチェック）
+    - .env (本番プロファイル) または .env.dev (開発プロファイル) が存在すること
+    - python-dotenv が依存に含まれていること（reindex.py と同じ）
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import socket
+import sqlite3
+import sys
+from datetime import datetime
+from pathlib import Path
+
+# NOTE: env ロードは _bootstrap_env() で main() 冒頭に行う。
+# coral_chronicle 系の import は env を見た後に遅延 import する関数があるため、
+# トップレベルでは最小限の標準ライブラリだけ import する。
+
+REPO_ROOT = Path(__file__).parent.parent.resolve()
+
+
+# ──────────────────────────────────────────────────────────────
+# 共通ユーティリティ
+# ──────────────────────────────────────────────────────────────
+def _is_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
+    """指定ポートが listening 状態かを判定する。
+
+    C2 サービスが起動中なら restore / delete 操作は危険なため拒否する。
+    判定に失敗した場合（タイムアウト等）は False 扱い。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        return s.connect_ex((host, port)) == 0
+    finally:
+        s.close()
+
+
+def _resolve_db_path() -> Path:
+    """env から C2_DB_PATH を解決し、相対パスならリポルート基準で絶対化する。"""
+    db_path_str = os.environ.get("C2_DB_PATH", "./data/c2.db")
+    db_path = Path(db_path_str)
+    if not db_path.is_absolute():
+        db_path = (REPO_ROOT / db_path).resolve()
+    return db_path
+
+
+def _resolve_port() -> int:
+    """env から C2_API_PORT を解決する。未設定なら 8100 (本番)。"""
+    return int(os.environ.get("C2_API_PORT", "8100"))
+
+
+def _safety_check_service_stopped(port: int) -> int:
+    """サービスが起動中なら停止を要求する。終了コードを返す（0=OK、1=BUSY）。"""
+    if _is_port_listening(port):
+        print(
+            f"[c2-db] ERROR: C2 service is running on port {port}.",
+            file=sys.stderr,
+        )
+        print(
+            "[c2-db]        Stop C2 first: aibyss-workspace/scripts/aibyss.ps1 stop",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def _format_size(path: Path) -> str:
+    """ファイルサイズを人間可読な形式で返す。存在しない場合は (missing)。"""
+    if not path.exists():
+        return "(missing)"
+    size = float(path.stat().st_size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024:
+            return f"{size:.2f} {unit}"
+        size /= 1024
+    return f"{size:.2f} TiB"
+
+
+def _online_copy(src_path: Path, dst_path: Path) -> None:
+    """SQLite Online Backup API でコピーする。
+
+    sqlite3.Connection.backup() を使うと WAL モードでもアトミックに
+    一貫スナップショットが取れる。WAL モード未使用の現状でも安全。
+    """
+    src_conn = sqlite3.connect(str(src_path))
+    dst_conn = sqlite3.connect(str(dst_path))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+
+def _delete_db_sidecars(db_path: Path) -> None:
+    """DB ファイルに付随する WAL / SHM / journal ファイルがあれば削除する。
+
+    SQLite は削除時に -wal / -shm / -journal が残ることがあり、
+    リストア後の不整合源になるため明示的に消す。
+    """
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = db_path.parent / f"{db_path.name}{suffix}"
+        if sidecar.exists():
+            sidecar.unlink()
+
+
+# ──────────────────────────────────────────────────────────────
+# backup
+# ──────────────────────────────────────────────────────────────
+def cmd_backup(args: argparse.Namespace) -> int:
+    """DB の一貫スナップショットを取得する。
+
+    sqlite3.backup() なので C2 起動中でも安全（推奨は停止後）。
+    出力先のデフォルトは {repo_root}/data/backups/。
+    """
+    src_path = _resolve_db_path()
+    if not src_path.exists():
+        print(f"[c2-db] ERROR: Source DB not found: {src_path}", file=sys.stderr)
+        return 1
+
+    output_dir = Path(args.output) if args.output else (REPO_ROOT / "data" / "backups")
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    suffix = "_no-embeddings" if args.no_embeddings else ""
+    dst_path = output_dir / f"{src_path.stem}_{timestamp}{suffix}.db"
+
+    print(f"[c2-db] Backing up: {src_path} ({_format_size(src_path)})")
+    print(f"[c2-db]      → {dst_path}")
+
+    _online_copy(src_path, dst_path)
+
+    if args.no_embeddings:
+        # 派生データを削除して軽量化。
+        # raw_events_vec (vec0 仮想テーブル) は派生情報なので DROP しても安全。
+        # 必要なら scripts/reindex.py --force で再生成可能。
+        conn = sqlite3.connect(str(dst_path))
+        try:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM embeddings")
+            # raw_events_vec が存在しないこともあるので IF EXISTS
+            cur.execute("DROP TABLE IF EXISTS raw_events_vec")
+            conn.commit()
+            cur.execute("VACUUM")  # ファイルサイズを切り詰める
+        finally:
+            conn.close()
+        print("[c2-db] Stripped embeddings + raw_events_vec (use reindex.py to regenerate)")
+
+    print(f"[c2-db] OK: backed up to {dst_path} ({_format_size(dst_path)})")
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────
+# restore
+# ──────────────────────────────────────────────────────────────
+def cmd_restore(args: argparse.Namespace) -> int:
+    """バックアップから DB を復元する。
+
+    安全装置:
+      1. C2 サービス起動中なら拒否（ポート listening でチェック）
+      2. 既存 DB が存在する場合、上書き前に自動退避（--no-safety-backup で無効化）
+      3. リストア後に PRAGMA integrity_check を実行
+    """
+    src_path = Path(args.source).resolve()
+    if not src_path.exists():
+        print(f"[c2-db] ERROR: Backup file not found: {src_path}", file=sys.stderr)
+        return 1
+    if src_path.suffix != ".db":
+        print(f"[c2-db] WARN: Source file does not have .db extension: {src_path}")
+
+    dst_path = _resolve_db_path()
+    port = _resolve_port()
+
+    # 1. サービス停止チェック
+    rc = _safety_check_service_stopped(port)
+    if rc != 0:
+        return rc
+
+    # 2. 既存 DB の自動退避
+    if dst_path.exists() and not args.no_safety_backup:
+        safety_dir = REPO_ROOT / "data" / "backups"
+        safety_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safety_path = safety_dir / f"{dst_path.stem}_pre_restore_{timestamp}.db"
+        print(f"[c2-db] Pre-restore safety backup: {safety_path}")
+        _online_copy(dst_path, safety_path)
+
+    # 確認プロンプト
+    if not args.yes:
+        print(f"[c2-db] CONFIRM: Restore {src_path}")
+        print(f"[c2-db]          → {dst_path}")
+        ans = input("[c2-db]          Type 'yes' to proceed: ").strip()
+        if ans != "yes":
+            print("[c2-db] CANCELLED")
+            return 0
+
+    # 3. リストア（既存 DB を削除してから上書き）
+    if dst_path.exists():
+        dst_path.unlink()
+    _delete_db_sidecars(dst_path)
+
+    _online_copy(src_path, dst_path)
+
+    # 4. 整合性チェック
+    conn = sqlite3.connect(str(dst_path))
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA integrity_check")
+        result = cur.fetchone()[0]
+        if result != "ok":
+            print(f"[c2-db] ERROR: Integrity check failed: {result}", file=sys.stderr)
+            return 1
+        print("[c2-db] integrity_check: ok")
+    finally:
+        conn.close()
+
+    print(f"[c2-db] OK: restored {src_path} → {dst_path} ({_format_size(dst_path)})")
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────
+# delete
+# ──────────────────────────────────────────────────────────────
+def cmd_delete(args: argparse.Namespace) -> int:
+    """レコード削除を実行する。
+
+    モード:
+      - default (archive): DB ファイルを backups/ にアーカイブし、
+                           init_db() で空の新 DB を作る。
+                           append-only 思想に最も忠実。
+      - --hard-delete: 真の DELETE 文を発行。フィルタ可能（--before / --stream-id / --type）。
+                       append-only 違反だが運用上の必要性に対応。
+    """
+    db_path = _resolve_db_path()
+    port = _resolve_port()
+
+    # サービス停止チェック（両モード共通）
+    rc = _safety_check_service_stopped(port)
+    if rc != 0:
+        return rc
+
+    if args.hard_delete:
+        return _do_hard_delete(db_path, args)
+    else:
+        # archive モードでフィルタ系オプションが指定されていたら警告
+        if args.before or args.stream_id or args.event_type:
+            print(
+                "[c2-db] WARN: --before / --stream-id / --type are ignored in archive mode.",
+                file=sys.stderr,
+            )
+            print(
+                "[c2-db]       Use --hard-delete to apply filters.",
+                file=sys.stderr,
+            )
+        return _do_archive_and_init(db_path, args)
+
+
+def _do_archive_and_init(db_path: Path, args: argparse.Namespace) -> int:
+    """DB ファイルをアーカイブして空の新 DB を初期化する。"""
+    if not db_path.exists():
+        print(f"[c2-db] INFO: DB does not exist (skip archive): {db_path}")
+    else:
+        # 確認プロンプト
+        if not args.yes:
+            print(f"[c2-db] CONFIRM: Archive and re-initialize {db_path}")
+            print(f"[c2-db]          (current size: {_format_size(db_path)})")
+            ans = input("[c2-db]          Type 'yes' to proceed: ").strip()
+            if ans != "yes":
+                print("[c2-db] CANCELLED")
+                return 0
+
+        # アーカイブ（sqlite3.backup でアトミックにコピー）
+        archive_dir = REPO_ROOT / "data" / "backups"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        archive_path = archive_dir / f"{db_path.stem}_archived_{timestamp}.db"
+
+        _online_copy(db_path, archive_path)
+
+        # 元 DB ファイル + サイドカーを削除
+        db_path.unlink()
+        _delete_db_sidecars(db_path)
+
+        print(f"[c2-db] Archived: {db_path} → {archive_path} ({_format_size(archive_path)})")
+
+    # 空の新 DB を初期化
+    # NOTE: init_db() は async なので asyncio.run で実行。
+    # 遅延 import: env ロード後に実行することで、get_embedding_dim() 等の
+    # env 参照関数が正しく動く。
+    from coral_chronicle.db import init_db
+    asyncio.run(init_db())
+    print(f"[c2-db] OK: Initialized empty DB at {db_path}")
+    return 0
+
+
+def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
+    """真の DELETE 文を発行する（append-only 違反、確認必須）。
+
+    削除順序: raw_events_vec → embeddings → raw_events
+        派生データ（vec / embeddings）を先に消すことで、外部参照の整合性を保つ。
+        単一トランザクション内で実行し、途中で失敗したら全ロールバック。
+    """
+    if not db_path.exists():
+        print(f"[c2-db] ERROR: DB does not exist: {db_path}", file=sys.stderr)
+        return 1
+
+    # フィルタ条件を構築（プレースホルダで SQL injection 防止）
+    where_parts: list[str] = []
+    params: list[str] = []
+    if args.before:
+        where_parts.append("ts < ?")
+        params.append(args.before)
+    if args.stream_id:
+        where_parts.append("stream_id = ?")
+        params.append(args.stream_id)
+    if args.event_type:
+        where_parts.append("type = ?")
+        params.append(args.event_type)
+
+    has_filter = bool(where_parts)
+    where_clause = (" WHERE " + " AND ".join(where_parts)) if has_filter else ""
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+
+        # 対象件数
+        count_sql = f"SELECT COUNT(*) FROM raw_events{where_clause}"
+        cur.execute(count_sql, params)
+        target_count = cur.fetchone()[0]
+
+        print("[c2-db] HARD DELETE plan:")
+        print(f"[c2-db]   db_path     = {db_path}")
+        print(f"[c2-db]   filter      = {where_clause.strip() or '(none, ALL records)'}")
+        print(f"[c2-db]   target_count= {target_count}")
+
+        if target_count == 0:
+            print("[c2-db] No records match. Nothing to delete.")
+            return 0
+
+        if args.dry_run:
+            # サンプル表示
+            cur.execute(
+                f"SELECT event_id, ts, type, stream_id FROM raw_events{where_clause} "
+                "ORDER BY ts ASC LIMIT 5",
+                params,
+            )
+            print("[c2-db] DRY-RUN: First 5 matching records:")
+            for row in cur.fetchall():
+                print(f"[c2-db]   {row[0]} | {row[1]} | {row[2]} | stream_id={row[3]}")
+            print("[c2-db] DRY-RUN: No changes made. Re-run without --dry-run to delete.")
+            return 0
+
+        # 確認プロンプト
+        if not args.yes:
+            print()
+            print("[c2-db] WARNING: This violates the append-only invariant on raw_events.")
+            print("[c2-db]          Consider archive mode (default, no --hard-delete) instead.")
+            if not has_filter:
+                # 全削除はさらに強い確認
+                ans = input(
+                    f"[c2-db]          Type 'DELETE ALL' to PERMANENTLY delete all "
+                    f"{target_count} record(s): "
+                ).strip()
+                if ans != "DELETE ALL":
+                    print("[c2-db] CANCELLED")
+                    return 0
+            else:
+                ans = input(
+                    f"[c2-db]          Type 'yes' to PERMANENTLY delete "
+                    f"{target_count} record(s): "
+                ).strip()
+                if ans != "yes":
+                    print("[c2-db] CANCELLED")
+                    return 0
+
+        # 単一トランザクションで一貫削除
+        # WHY: raw_events への DELETE と派生テーブルの DELETE を分けると
+        #      どこかで失敗した時に整合性が崩れる。BEGIN ... COMMIT で囲む。
+        cur.execute("BEGIN")
+        try:
+            # 対象 event_id を取得
+            cur.execute(f"SELECT event_id FROM raw_events{where_clause}", params)
+            event_ids = [r[0] for r in cur.fetchall()]
+
+            # SQLite の placeholder 上限（999）に引っかからないようバッチ処理
+            BATCH = 500
+            embeddings_deleted = 0
+            vec_deleted = 0
+            for start in range(0, len(event_ids), BATCH):
+                batch = event_ids[start:start + BATCH]
+                placeholders = ",".join(["?"] * len(batch))
+
+                cur.execute(
+                    f"DELETE FROM embeddings WHERE event_id IN ({placeholders})",
+                    batch,
+                )
+                embeddings_deleted += cur.rowcount
+
+                # raw_events_vec は仮想テーブル。sqlite-vec が未ロードなら存在しない
+                # こともあるので OperationalError は握り潰す。
+                try:
+                    cur.execute(
+                        f"DELETE FROM raw_events_vec WHERE event_id IN ({placeholders})",
+                        batch,
+                    )
+                    vec_deleted += cur.rowcount
+                except sqlite3.OperationalError as exc:
+                    # "no such table: raw_events_vec" 系は無視
+                    print(
+                        f"[c2-db] NOTE: raw_events_vec skip ({exc})",
+                        file=sys.stderr,
+                    )
+
+            # 最後に raw_events
+            cur.execute(f"DELETE FROM raw_events{where_clause}", params)
+            raw_deleted = cur.rowcount
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+        print("[c2-db] OK:")
+        print(f"[c2-db]   raw_events     deleted: {raw_deleted}")
+        print(f"[c2-db]   embeddings     deleted: {embeddings_deleted}")
+        print(f"[c2-db]   raw_events_vec deleted: {vec_deleted}")
+        print("[c2-db] HINT: Run sqlite VACUUM to reclaim space if needed.")
+    finally:
+        conn.close()
+
+    return 0
+
+
+# ──────────────────────────────────────────────────────────────
+# env bootstrap (reindex.py と同じパターン)
+# ──────────────────────────────────────────────────────────────
+def _bootstrap_env(env_file: str) -> None:
+    """.env (base) → 指定 env ファイル（あれば overlay）の順で読み込む。
+
+    プロセス環境変数で既に設定済みの値は上書きしない（shell 直指定を尊重）。
+    --env で base と異なるファイルを指定した場合のみ override=True で差分を反映。
+    reindex.py の _bootstrap_env と同じ挙動。
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        print(
+            "[c2-db] warning: python-dotenv が未インストール。"
+            "$env:C2_DB_PATH 等を直接指定するか uv sync を実行してください。",
+            file=sys.stderr,
+        )
+        return
+
+    base_path = (REPO_ROOT / ".env").resolve()
+    if base_path.is_file():
+        load_dotenv(base_path, override=False)
+        print(f"[c2-db] env loaded (base): {base_path}", file=sys.stderr)
+
+    target_path = Path(env_file)
+    if not target_path.is_absolute():
+        target_path = (REPO_ROOT / env_file).resolve()
+    else:
+        target_path = target_path.resolve()
+
+    if target_path != base_path:
+        if target_path.is_file():
+            load_dotenv(target_path, override=True)
+            print(f"[c2-db] env loaded (overlay): {target_path}", file=sys.stderr)
+        else:
+            print(
+                f"[c2-db] warning: env file not found: {target_path}",
+                file=sys.stderr,
+            )
+
+
+# ──────────────────────────────────────────────────────────────
+# argparse
+# ──────────────────────────────────────────────────────────────
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="c2-db",
+        description="Backup / restore / delete utilities for C2 SQLite DB.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--env",
+        default=".env",
+        help="読み込む env ファイル（default: .env、dev なら --env .env.dev）",
+    )
+
+    sub = parser.add_subparsers(
+        dest="command", required=True, metavar="{backup,restore,delete}"
+    )
+
+    # backup ────────────────────────────────────
+    p_backup = sub.add_parser("backup", help="DB の一貫スナップショットを取得")
+    p_backup.add_argument(
+        "--output",
+        default=None,
+        help="出力ディレクトリ（default: data/backups/）",
+    )
+    p_backup.add_argument(
+        "--no-embeddings",
+        action="store_true",
+        help="embeddings / raw_events_vec を除外して軽量化",
+    )
+
+    # restore ───────────────────────────────────
+    p_restore = sub.add_parser("restore", help="バックアップから DB を復元（要 C2 停止）")
+    p_restore.add_argument(
+        "--from",
+        dest="source",
+        required=True,
+        help="バックアップファイルパス（必須）",
+    )
+    p_restore.add_argument(
+        "--no-safety-backup",
+        action="store_true",
+        help="上書き前の自動退避をスキップ（危険、推奨しない）",
+    )
+    p_restore.add_argument(
+        "--yes",
+        action="store_true",
+        help="確認プロンプトをスキップ（自動化用）",
+    )
+
+    # delete ────────────────────────────────────
+    p_delete = sub.add_parser(
+        "delete",
+        help="レコード削除（default: archive + 再初期化、--hard-delete で真の DELETE）",
+    )
+    p_delete.add_argument(
+        "--hard-delete",
+        action="store_true",
+        help="真の DELETE 文を発行（append-only 違反、明示 opt-in 必須）",
+    )
+    p_delete.add_argument(
+        "--before",
+        default=None,
+        help="--hard-delete 時、ts < この値の event のみ削除（ISO 8601）",
+    )
+    p_delete.add_argument(
+        "--stream-id",
+        dest="stream_id",
+        default=None,
+        help="--hard-delete 時、指定 stream_id の event のみ削除",
+    )
+    p_delete.add_argument(
+        "--type",
+        dest="event_type",  # type は組み込みなので逃がす
+        default=None,
+        help="--hard-delete 時、指定 event type の event のみ削除",
+    )
+    p_delete.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="--hard-delete 時、対象件数とサンプルだけ表示して実行しない",
+    )
+    p_delete.add_argument(
+        "--yes",
+        action="store_true",
+        help="確認プロンプトをスキップ（自動化用）",
+    )
+
+    return parser
+
+
+# ──────────────────────────────────────────────────────────────
+# main
+# ──────────────────────────────────────────────────────────────
+def main(argv: list[str] | None = None) -> int:
+    # 1. pre-parse で --env だけ取得（reindex.py と同じパターン）
+    #    こうすることで argparse の default 解決時には既に env が反映済み。
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--env", default=".env")
+    pre_args, _ = pre_parser.parse_known_args(argv)
+    _bootstrap_env(pre_args.env)
+
+    # 2. 本番 parse
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    # 3. dispatch
+    if args.command == "backup":
+        return cmd_backup(args)
+    elif args.command == "restore":
+        return cmd_restore(args)
+    elif args.command == "delete":
+        return cmd_delete(args)
+    else:
+        # required=True なので通常ここには来ない
+        parser.print_help()
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

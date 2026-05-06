@@ -212,3 +212,8 @@ __marimo__/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+
+# c2_db.py のバックアップ出力先。
+# DB スナップショット（個人発話・LLM 出力など機密データ）が置かれるため必ず除外する。
+# data/*.db のグロブはサブディレクトリ配下にマッチしないので明示的に書く。
+data/backups/
