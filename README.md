@@ -1,13 +1,19 @@
 # aibyss-coral-chronicle (C2)
 
-A.I.byss Suite の「歴史書」。Event Bus から購読したイベントを append-only RAW store に保存し、タイムライン取得・意味検索 (semantic search)・会話メモリ (RAG) の基盤を提供する。
+A.I.byss Suite の **歴史書（正史）**。Event Bus (Redis Streams) から購読したイベントを
+append-only RAW store に保存し、タイムライン取得・意味検索 (semantic search)・会話メモリ (RAG)
+の基盤を提供する。L2 が発行したすべてのイベントの「唯一の真実源」であり、L2 は C2 の
+`/retrieve` を HTTP で叩いて過去の会話を参照する。
 
-> **実装状況** (2026-04-12):
+> 深海×AI の探求で「潜った記録」を失わないための層。崩れない配信の裏で、改善が回る運用を支える。
+
+> **実装状況** (2026-05-25):
 > - Walking Skeleton (Step 2-3) 完了
-> - Sprint Axis B Block 4-5: `/retrieve` (LIKE 検索) + `/retrieve/recent` (時系列リコール) 実装済み
-> - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み
-> - Follow-up 1-7: モデル切替 .env 対応、TD-5〜8 修正、ログ改善 完了
+> - Sprint Axis B: `/retrieve` (LIKE 検索) + `/retrieve/recent` (時系列リコール) 実装済み
+> - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み（モデル切替 .env 対応・ログ改善）
 > - テスト: **121 passed**
+
+関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[V2 = aibyss-nautilus-v2](https://github.com/think-ai-lab/aibyss-nautilus-v2)（HUD）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
 ---
 
@@ -160,6 +166,9 @@ uv run python -m scripts.reindex --force
 
 # 特定日以降のみ
 uv run python -m scripts.reindex --since 2026-04-01
+
+# モデル / バッチサイズを明示
+uv run python -m scripts.reindex --model voyage-3-lite --batch-size 16
 ```
 
 ### Embedding モデル変更
@@ -232,27 +241,35 @@ aibyss-coral-chronicle/
 
 ---
 
+## 主要概念
+
+- **`stream_idx` は C2 の専権フィールド** — RAW 保存時に C2 が stream_id ごとに 0 始まりで採番する、タイムラインの全体順序キー。L2/V2 は Event Envelope に含めない（Guardrail G-1）。`seq` は publisher ローカルな補助番号で全体順序には使わない。
+- **2 層データモデル** — Layer 1 = `raw_events`（append-only / 不変 / 唯一の真実源）、Layer 2 = `embeddings` + `raw_events_vec`（再生成可能な派生）。embedding は常に `reindex.py --force` で作り直せる。
+- **fail-open な検索** — `/retrieve` は意味検索を試み、Voyage API 不通・sqlite-vec 不在・0 件時は自動的に LIKE 検索へフォールバックする（`search_mode` で判別可能）。例外で落とさず、必ず応答を返す。
+- **`extract_response_text`** — `llm.final` の payload が `{"response": ...}` 形式の JSON の場合、excerpt 生成時に `response` フィールドだけを抽出する（検索結果に JSON 全文が出ないようにする）。
+- **Embedding Deriver のライフサイクル** — FastAPI の lifespan で Bus Consumer と Deriver（`asyncio.Queue` のバックグラウンドタスク）が起動する。`C2_EMBED_ENABLED=false` で Deriver を止め、`reindex.py` の手動生成のみに切り替えられる。
+- **検索対象** — embedding/検索の対象は `utterance.final` と `llm.final` のみ（他 type は RAW 保存のみ）。
+
+---
+
 ## アーキテクチャ
 
-```
-L2 / V2 ──(Redis Streams)──► bus.py (Consumer)
-                                  │
-                                  ├─► append_event() → raw_events (SQLite)
-                                  │
-                                  └─► enqueue_for_embedding() → asyncio.Queue
-                                                                    │
-                                                                    ▼
-                                                          embedder.py (Deriver)
-                                                                    │
-                                                          ├─► Voyage API (httpx)
-                                                          │
-                                                          └─► embeddings + raw_events_vec
+内部構造の編集可能な詳細図（ingest → raw_events → Deriver → Voyage → vec、retrieve/timeline 経路、2 層モデル）:
+[`../aibyss-workspace/docs/diagrams/coral-chronicle-internals.drawio`](../aibyss-workspace/docs/diagrams/coral-chronicle-internals.drawio)
 
-L2 ──(HTTP GET)──► api.py
-                      │
-                      ├─► /retrieve      → embed query → sqlite-vec K-NN → (fallback: LIKE)
-                      ├─► /retrieve/recent → raw_events ORDER BY ts DESC
-                      └─► /timeline       → raw_events ORDER BY stream_idx ASC
+```mermaid
+flowchart TD
+    LV["L2 / V2"] -->|Redis Streams| BUS["bus.py（Consumer / cg-c2）"]
+    BUS --> AE["append_event() → raw_events（SQLite）"]
+    BUS --> EQ["enqueue_for_embedding() → asyncio.Queue"]
+    EQ --> DER["embedder.py（Deriver）"]
+    DER -->|httpx| VOY["Voyage API"]
+    DER --> EMB["embeddings + raw_events_vec"]
+    L2C["L2"] -->|HTTP GET| API["api.py"]
+    API --> R1["/retrieve → embed query → sqlite-vec K-NN →（fallback: LIKE）"]
+    API --> R2["/retrieve/recent → raw_events ORDER BY ts DESC"]
+    API --> R3["/timeline → raw_events ORDER BY stream_idx ASC"]
+    R1 -.->|KNN 照合| EMB
 ```
 
 ### 2 層データモデル
@@ -270,10 +287,12 @@ L2 ──(HTTP GET)──► api.py
 
 | ドキュメント | 場所 |
 |------------|------|
-| システム全体設計 | `../aibyss-workspace/docs/design/system.md` |
+| システム連携全体図 / イベントライフサイクル | [`../aibyss-workspace/docs/diagrams/`](../aibyss-workspace/docs/diagrams/) |
+| システム全体設計（アーキテクチャ） | [`../aibyss-workspace/docs/architecture.md`](../aibyss-workspace/docs/architecture.md) |
+| システム設計契約 | `../aibyss-workspace/docs/design/system.md` |
 | C2 詳細設計 | `../aibyss-workspace/docs/design/coral-chronicle.md` |
 | L2 retriever 設計 | `../aibyss-workspace/docs/design/lab-lounge-retriever.md` |
-| Event Envelope スキーマ | `../aibyss-workspace/specs/event-envelope-0.1.schema.json` |
+| Event Envelope スキーマ | [`../aibyss-workspace/specs/event-envelope-0.1.schema.json`](../aibyss-workspace/specs/event-envelope-0.1.schema.json) |
 
 **設計契約上の重要事項**:
 - `POST /events` は補助入口（デバッグ/リプレイ用）。通常の永続化は Event Bus 経由。
