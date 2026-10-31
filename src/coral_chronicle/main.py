@@ -2,7 +2,7 @@
 main.py — Coral Chronicle エントリポイント
 
 起動:
-  uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port 8100
+  uv run uvicorn coral_chronicle.main:app --host 127.0.0.1 --port 8100
   または
   uv run python -m coral_chronicle.main
 
@@ -85,4 +85,6 @@ app.include_router(router)
 
 if __name__ == "__main__":
     port = int(os.environ.get("C2_API_PORT", 8100))
-    uvicorn.run("coral_chronicle.main:app", host="0.0.0.0", port=port, reload=False)
+    # WHY: API は認証なしで発話の読み取りと正史への書き込みを公開している。呼び出し元は
+    #      同じ機械の L2 だけなので、LAN へ出さない。
+    uvicorn.run("coral_chronicle.main:app", host="127.0.0.1", port=port, reload=False)

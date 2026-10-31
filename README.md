@@ -58,7 +58,7 @@ cp .env.example .env
 | `C2_DB_PATH` | `./data/c2.db` | SQLite ファイルのパス |
 | `C2_API_PORT` | `8100` | REST API リッスンポート |
 | `AIBYSS_SCHEMA_PATH` | *(自動探索)* | スキーマファイルの絶対パス（省略で兄弟 workspace を探索） |
-| `REDIS_URL` | `redis://localhost:6379` | Redis 接続 URL（空文字にすると Consumer 無効化） |
+| `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL（空文字にすると Consumer 無効化） |
 | `REDIS_STREAM_KEY` | `aibyss:events` | 購読する Redis Stream キー |
 | `REDIS_CONSUMER_GROUP` | `cg-c2` | Consumer Group 名 |
 | `VOYAGE_API_KEY` | *(空)* | Voyage AI API キー (意味検索に必須、未設定時は LIKE fallback) |
@@ -89,7 +89,7 @@ cp .env.example .env
 ### 手動起動 (uvicorn 直接)
 
 ```bash
-uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port 8100
+uv run uvicorn coral_chronicle.main:app --host 127.0.0.1 --port 8100
 ```
 
 起動直後のログ:

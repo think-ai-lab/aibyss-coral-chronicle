@@ -88,4 +88,5 @@ Write-Host "  REDIS_CONSUMER_GROUP  = $env:REDIS_CONSUMER_GROUP"
 $Port = if ($env:C2_API_PORT) { $env:C2_API_PORT } else { "8100" }
 
 Write-Host "[coral-chronicle/prod] uvicorn を起動します (port=$Port)..." -ForegroundColor Green
-uv run uvicorn coral_chronicle.main:app --host 0.0.0.0 --port $Port
+# WHY: API は認証なしなので LAN へ出さない。呼び出し元は同じ機械の L2 だけ。
+uv run uvicorn coral_chronicle.main:app --host 127.0.0.1 --port $Port
