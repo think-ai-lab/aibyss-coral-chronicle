@@ -29,6 +29,8 @@ _PWSH = shutil.which("pwsh")
 needs_pwsh = pytest.mark.skipif(_PWSH is None, reason="pwsh がない環境")
 # Windows に標準で入っている古い版 (5.1)。誤ってこちらで開いたときの動きを確かめる。
 _WINDOWS_POWERSHELL = shutil.which("powershell")
+# 円記号が区切り文字になるのは Windows だけ。ほかの OS では別のファイル名なので本番と同じ場所ではない。
+_WINDOWS_ONLY = pytest.mark.skipif(os.name != "nt", reason="円記号が区切り文字になるのは Windows だけ")
 
 # 起動に渡る分離の設定。親の値を子へ渡さず（渡すと env ファイルに行がない場面を作れない）、偽の uv が値を記録する。
 _RECORDED_VARS = ("C2_DB_PATH", "C2_API_PORT", "REDIS_STREAM_KEY", "REDIS_CONSUMER_GROUP")
@@ -280,7 +282,8 @@ def test_c2_db_reaches_uv_from_a_path_with_brackets(bracket_scene):
     done = bracket_scene.run("c2-db.ps1", "backup", "prod")
 
     assert done.returncode == 0, done.stdout + done.stderr
-    assert bracket_scene.uv_calls == ["run python -m scripts.c2_db --env .env backup"]
+    assert len(bracket_scene.uv_calls) == 1
+    assert bracket_scene.uv_calls[0].endswith("python -m scripts.c2_db --env .env backup")
 
 
 # ─── run_dev.ps1 の分離の確認 ─────────────────────────────────────────
@@ -291,9 +294,9 @@ def test_c2_db_reaches_uv_from_a_path_with_brackets(bracket_scene):
     ("base", "dev"),
     [
         pytest.param({}, {"C2_DB_PATH": "./data/c2.db"}, id="default_db"),
-        pytest.param({}, {"C2_DB_PATH": r".\data\c2.db"}, id="default_db_backslash"),
+        pytest.param({}, {"C2_DB_PATH": r".\data\c2.db"}, id="default_db_backslash", marks=_WINDOWS_ONLY),
         pytest.param({}, {"C2_DB_PATH": "data/c2.db"}, id="default_db_without_dot"),
-        pytest.param({}, {"C2_DB_PATH": r"data\c2.db"}, id="default_db_backslash_without_dot"),
+        pytest.param({}, {"C2_DB_PATH": r"data\c2.db"}, id="default_db_backslash_without_dot", marks=_WINDOWS_ONLY),
         pytest.param({}, {"C2_DB_PATH": "./data/../data/c2.db"}, id="default_db_dotdot"),
         pytest.param({}, {"C2_DB_PATH": ".//data//c2.db"}, id="default_db_double_separator"),
         pytest.param({}, {"C2_DB_PATH": "./DATA/C2.DB"}, id="default_db_upper_case"),

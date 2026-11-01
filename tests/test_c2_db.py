@@ -1,12 +1,13 @@
 """
-tests/test_c2_db.py — scripts/c2_db.py の restore / delete の止まり方のテスト
+tests/test_c2_db.py — scripts/c2_db.py の backup / restore / delete の止まり方と実動のテスト
 
 restore / delete は、指定の env ファイルがないとき、またはそのファイルで分離された DB を
 指せていないときは、DB に触らず exit 1 で止まる。そのまま進むと C2_DB_PATH が本番 DB を
-指したままになり、dev のつもりの操作で本番を書き換えてしまうので、「DB のバイト列が
-変わらないこと」まで確かめる。
+指したままになり、dev のつもりの操作で本番を書き換えてしまう。--env .env は backup も含めて、
+シェルに残った値で別の宛先へ向いていれば止まる。c2_db.py は本番の正史を書き換える道具なので、
+止まる場面は「両方の DB のバイト列が変わらず、退避も増えないこと」まで確かめる。
 
-実の .env を読まないよう、REPO_ROOT を一時ディレクトリへ差し替えて流す。
+実の .env と実の data/ に触らないよう、REPO_ROOT と作業ディレクトリを一時ディレクトリへ差し替えて流す。
 """
 
 import asyncio
