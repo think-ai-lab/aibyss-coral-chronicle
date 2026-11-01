@@ -117,6 +117,7 @@ Write-Host "  REDIS_STREAM_KEY      = $env:REDIS_STREAM_KEY"
 Write-Host "  REDIS_CONSUMER_GROUP  = $env:REDIS_CONSUMER_GROUP"
 
 # ── 分離違反の安全チェック ──
+# REDIS_CONSUMER_GROUP は未設定でも止めない (既定の cg-c2 になるが、読むのは dev のストリームなので本番と取り合わない)。
 $ViolationFound = $false
 
 # WHY: 文字列のまま比べると data/c2.db や絶対パスを見逃し、dev の発話が本番 DB へ入る。追記のみの正史からは戻しにくい。
@@ -137,7 +138,11 @@ if ($env:C2_API_PORT -eq "8100") {
     Write-Warning "C2_API_PORT が本番ポート 8100 を指しています。ポート衝突で起動失敗します。"
     $ViolationFound = $true
 }
-if ($env:REDIS_STREAM_KEY -eq "aibyss:events") {
+# WHY: 未設定は C2 の既定の本番ストリームへ向き、本番の発話を読み込む。空の名前のストリームには何も届かない。
+if ([string]::IsNullOrWhiteSpace($env:REDIS_STREAM_KEY)) {
+    Write-Warning "REDIS_STREAM_KEY が未設定か空です。未設定は本番ストリーム 'aibyss:events' へ向き、空の値には発話が届きません。"
+    $ViolationFound = $true
+} elseif ($env:REDIS_STREAM_KEY -eq "aibyss:events") {
     Write-Warning "REDIS_STREAM_KEY が本番ストリーム 'aibyss:events' を指しています。dev 発話が本番 C2 と同じストリームで競合します。"
     $ViolationFound = $true
 }

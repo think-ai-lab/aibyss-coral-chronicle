@@ -252,6 +252,62 @@ def test_run_dev_stops_when_db_path_is_unset_or_empty(scene, base, dev):
 
 
 @needs_pwsh
+@pytest.mark.parametrize(
+    ("base", "dev", "reason"),
+    [
+        pytest.param({}, {"REDIS_STREAM_KEY": "aibyss:events"}, "本番ストリーム", id="production"),
+        pytest.param({}, {"REDIS_STREAM_KEY": None}, "本番ストリーム", id="base_value_no_dev_line"),
+        pytest.param(
+            {"REDIS_STREAM_KEY": None}, {"REDIS_STREAM_KEY": None}, "REDIS_STREAM_KEY が未設定か空", id="no_line"
+        ),
+        pytest.param({}, {"REDIS_STREAM_KEY": ""}, "REDIS_STREAM_KEY が未設定か空", id="empty"),
+        pytest.param({}, {"REDIS_STREAM_KEY": '"  "'}, "REDIS_STREAM_KEY が未設定か空", id="blank"),
+    ],
+)
+def test_run_dev_stops_when_stream_is_production_unset_or_empty(scene, base, dev, reason):
+    """未設定は C2 の既定の本番ストリームへ向き、group が別でも本番の発話を dev の DB へ読み込む。空の名前には何も届かない。"""
+    scene.set_lines(".env", base)
+    scene.set_lines(".env.dev", dev)
+
+    done = scene.run("run_dev.ps1")
+
+    _assert_stopped_before_uv(scene, done, reason)
+
+
+@needs_pwsh
+def test_run_dev_stops_on_the_production_port(scene):
+    """本番と同じポートでは、並行稼働の前提が崩れる。"""
+    scene.set_lines(".env.dev", {"C2_API_PORT": "8100"})
+
+    done = scene.run("run_dev.ps1")
+
+    _assert_stopped_before_uv(scene, done, "本番ポート")
+
+
+@needs_pwsh
+def test_run_dev_stops_on_the_production_group(scene):
+    """本番と同じグループは、本番 C2 と発話を取り合う。"""
+    scene.set_lines(".env.dev", {"REDIS_CONSUMER_GROUP": "cg-c2"})
+
+    done = scene.run("run_dev.ps1")
+
+    _assert_stopped_before_uv(scene, done, "本番 CG")
+
+
+@needs_pwsh
+def test_run_dev_starts_without_a_group_line(scene):
+    """グループの未設定は既定の cg-c2 になるが、読むのは dev のストリームなので本番と取り合わない。止めない。"""
+    scene.set_lines(".env", {"REDIS_CONSUMER_GROUP": None})
+    scene.set_lines(".env.dev", {"REDIS_CONSUMER_GROUP": None})
+
+    done = scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert scene.recorded("REDIS_STREAM_KEY") == "aibyss:events-dev"
+    assert scene.recorded("REDIS_CONSUMER_GROUP") == ""
+
+
+@needs_pwsh
 def test_run_dev_starts_with_the_templates(scene):
     """雛形どおりの .env と .env.dev は uv まで届き、分離された値で起動する。"""
     done = scene.run("run_dev.ps1")
