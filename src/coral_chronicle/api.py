@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .bus import READ_STALE_AFTER_SEC, consumer_enabled, last_read_age_sec
+from .bus import READ_STALE_AFTER_SEC, _stream_key, consumer_enabled, last_read_age_sec
 from .db import (
     VecExtensionNotAvailable,
     append_event,
@@ -382,6 +382,9 @@ async def get_retrieve_recent(
 #
 # listen しているかだけでは判定にならない。consumer のタスクが例外で終わっても API は
 # 応答を続けるので、「歴史書が記録を続けているか」はタスクの生死と読み取りの鮮度で見る。
+#
+# どの状態でもストリーム名を返す。WHY: 別のモードで動いている C2 を 200 だけでは見分けられない
+# ので、確認する側が「期待したストリームを読んでいるか」まで比べられるようにする。
 
 @router.get("/health")
 async def get_health(request: Request) -> JSONResponse:
@@ -389,18 +392,22 @@ async def get_health(request: Request) -> JSONResponse:
     Bus consumer が記録を続けているかを返す。
 
     Response:
-      200 {"status": "disabled"}
+      200 {"status": "disabled", "stream": "aibyss:events"}
           REDIS_URL が空で、consumer を動かさない構成
-      200 {"status": "ok", "last_read_age_sec": 0.8}
+      200 {"status": "ok", "stream": "aibyss:events", "last_read_age_sec": 0.8}
           タスクが生きていて、最後の XREADGROUP 成功（空応答を含む）から 10 秒以内
-      503 {"status": "degraded", "reason": "consumer_stopped", "last_read_age_sec": 12.3 | null}
+      503 {"status": "degraded", "stream": "aibyss:events", "reason": "consumer_stopped",
+           "last_read_age_sec": 12.3 | null}
           タスクが終了している、または起動していない
-      503 {"status": "degraded", "reason": "consumer_stale", "last_read_age_sec": 15.1 | null}
+      503 {"status": "degraded", "stream": "aibyss:events", "reason": "consumer_stale",
+           "last_read_age_sec": 15.1 | null}
           タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない
           （Redis 不通やグループの消失など。起動直後の最初の読み取りが返るまでもここに入る）
     """
+    stream = _stream_key()
+
     if not consumer_enabled():
-        return JSONResponse(status_code=200, content={"status": "disabled"})
+        return JSONResponse(status_code=200, content={"status": "disabled", "stream": stream})
 
     # lifespan が置くタスク。lifespan を通らない起動では属性自体がない
     consumer_task = getattr(request.app.state, "consumer_task", None)
@@ -413,10 +420,10 @@ async def get_health(request: Request) -> JSONResponse:
     else:
         return JSONResponse(
             status_code=200,
-            content={"status": "ok", "last_read_age_sec": age},
+            content={"status": "ok", "stream": stream, "last_read_age_sec": age},
         )
 
     return JSONResponse(
         status_code=503,
-        content={"status": "degraded", "reason": reason, "last_read_age_sec": age},
+        content={"status": "degraded", "stream": stream, "reason": reason, "last_read_age_sec": age},
     )

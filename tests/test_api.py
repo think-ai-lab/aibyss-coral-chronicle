@@ -704,6 +704,8 @@ async def test_retrieve_recent_search_mode_field(client, base_event):
 # Redis へは接続しない。時計を差し替えるので、sleep せずに「10 秒経った」状態を作れる。
 
 _HEALTH_NOW = 1000.0
+# 親シェルの REDIS_STREAM_KEY に左右されないよう、テストの値を立てて比べる
+_HEALTH_STREAM = "aibyss:events-health-test"
 
 
 @pytest.fixture
@@ -717,6 +719,7 @@ def health_state(monkeypatch):
     from coral_chronicle.main import app
 
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
     monkeypatch.setattr(bus, "_monotonic", lambda: _HEALTH_NOW)
     monkeypatch.setattr(bus, "_last_read_at", None)
 
@@ -753,13 +756,24 @@ async def _finished_task(exc: Exception | None) -> asyncio.Task:
     return task
 
 
-async def test_health_disabled_when_redis_url_empty(client):
+async def test_health_disabled_when_redis_url_empty(client, monkeypatch):
     """REDIS_URL が空なら consumer を動かさない構成なので、タスクがなくても 200 disabled。"""
     # conftest が REDIS_URL を空にしている
+    monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
+
     resp = await client.get("/health")
 
     assert resp.status_code == 200
-    assert resp.json() == {"status": "disabled"}
+    assert resp.json() == {"status": "disabled", "stream": _HEALTH_STREAM}
+
+
+async def test_health_reports_default_stream_when_key_is_unset(client, monkeypatch):
+    """REDIS_STREAM_KEY がなければ、consumer が読む既定のストリーム名を返す。"""
+    monkeypatch.delenv("REDIS_STREAM_KEY", raising=False)
+
+    resp = await client.get("/health")
+
+    assert resp.json()["stream"] == "aibyss:events"
 
 
 async def test_health_ok_when_task_alive_and_read_is_fresh(
@@ -771,7 +785,7 @@ async def test_health_ok_when_task_alive_and_read_is_fresh(
     resp = await client.get("/health")
 
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "last_read_age_sec": 3.5}
+    assert resp.json() == {"status": "ok", "stream": _HEALTH_STREAM, "last_read_age_sec": 3.5}
 
 
 async def test_health_ok_at_exactly_stale_limit(client, health_state, alive_consumer_task):
@@ -781,7 +795,7 @@ async def test_health_ok_at_exactly_stale_limit(client, health_state, alive_cons
     resp = await client.get("/health")
 
     assert resp.status_code == 200
-    assert resp.json() == {"status": "ok", "last_read_age_sec": 10.0}
+    assert resp.json() == {"status": "ok", "stream": _HEALTH_STREAM, "last_read_age_sec": 10.0}
 
 
 async def test_health_503_when_task_alive_but_read_is_stale(
@@ -795,6 +809,7 @@ async def test_health_503_when_task_alive_but_read_is_stale(
     assert resp.status_code == 503
     assert resp.json() == {
         "status": "degraded",
+        "stream": _HEALTH_STREAM,
         "reason": "consumer_stale",
         "last_read_age_sec": 10.5,
     }
@@ -811,6 +826,7 @@ async def test_health_503_when_task_alive_but_never_read(
     assert resp.status_code == 503
     assert resp.json() == {
         "status": "degraded",
+        "stream": _HEALTH_STREAM,
         "reason": "consumer_stale",
         "last_read_age_sec": None,
     }
@@ -832,6 +848,7 @@ async def test_health_503_when_task_finished(client, health_state, exc):
     assert resp.status_code == 503
     assert resp.json() == {
         "status": "degraded",
+        "stream": _HEALTH_STREAM,
         "reason": "consumer_stopped",
         "last_read_age_sec": 1.0,
     }
@@ -844,6 +861,7 @@ async def test_health_503_when_task_never_started(client, health_state):
     assert resp.status_code == 503
     assert resp.json() == {
         "status": "degraded",
+        "stream": _HEALTH_STREAM,
         "reason": "consumer_stopped",
         "last_read_age_sec": None,
     }
@@ -873,6 +891,7 @@ async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch)
     fake_client.xreadgroup = fake_xreadgroup
 
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
     monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
     monkeypatch.setattr(bus, "_last_read_at", None)
     # lifespan が置くタスクを、テストの後で消してもらうための登録
@@ -888,5 +907,7 @@ async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch)
 
     assert resp_running.status_code == 200
     assert resp_running.json()["status"] == "ok"
+    assert resp_running.json()["stream"] == _HEALTH_STREAM
     assert resp_stopped.status_code == 503
     assert resp_stopped.json()["reason"] == "consumer_stopped"
+    assert resp_stopped.json()["stream"] == _HEALTH_STREAM
