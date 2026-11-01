@@ -138,4 +138,5 @@ $Port = if ($env:C2_API_PORT) { $env:C2_API_PORT } else { "8101" }
 
 Write-Host "[coral-chronicle/dev] uvicorn を起動します (port=$Port)..." -ForegroundColor Green
 # WHY: API は認証なしなので LAN へ出さない。呼び出し元は同じ機械の L2 だけ。
-uv run uvicorn coral_chronicle.main:app --host 127.0.0.1 --port $Port
+# WHY: --frozen で起動のたびに依存を解決し直さない。uv.lock を書き換えず、配信の直前に依存が動かない。
+uv run --frozen uvicorn coral_chronicle.main:app --host 127.0.0.1 --port $Port
