@@ -941,7 +941,7 @@ async def test_health_reason_prefers_consumer_state_over_append_failing(
 async def test_health_follows_append_failures_through_process_message(
     client, health_state, alive_consumer_task, base_event
 ):
-    """本物の _process_message が数えた失敗で 503 になり、次の append が返るまで残る。
+    """本物の _process_message が数えた失敗で 503 になり、consumer が次に処理した append が返るまで残る。
 
     カウンタの置き場と /health のつなぎ込みが切れると、値を直接置く上のテストは緑のままになる。
     """
@@ -985,6 +985,26 @@ async def test_health_follows_append_failures_through_process_message(
     assert resp_no_new_event.status_code == 503
     assert resp_recovered.status_code == 200
     assert resp_recovered.json()["status"] == "ok"
+
+
+async def test_post_event_does_not_clear_append_failing(
+    client, health_state, alive_consumer_task, readable_schema, monkeypatch, base_event
+):
+    """POST /events の成功では append_failing は消えない（README の説明どおり）。
+
+    WHY: 消すと、確かめるために正史へイベントを入れることを勧める形になる。consumer が書けることの証明でもない。
+    """
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER)
+
+    resp_post = await client.post("/events", json=base_event)
+    resp_health = await client.get("/health")
+
+    assert resp_post.status_code == 201
+    assert resp_health.status_code == 503
+    assert resp_health.json()["reason"] == "append_failing"
 
 
 async def test_health_does_not_say_stale_while_a_batch_of_failing_appends_is_processed(

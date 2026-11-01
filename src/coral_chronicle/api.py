@@ -417,7 +417,7 @@ async def get_health(request: Request) -> JSONResponse:
       503 {"status": "degraded", "stream": "aibyss:events", "reason": "append_failing",
            "last_read_age_sec": 0.8}
           読めているが、append_event が失敗し続けている（DB に書けないなど）。
-          次の append_event が返るまで残る
+          consumer が次に処理したイベントの append_event が返るまで残る（POST /events は数えない）
 
     reason が複数当てはまるときは consumer_stopped > consumer_stale > append_failing の順で返す。
     """

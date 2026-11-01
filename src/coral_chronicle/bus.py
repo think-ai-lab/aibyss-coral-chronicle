@@ -129,8 +129,10 @@ def append_failing() -> bool:
     """
     append_event が失敗し続けているかを返す。
 
-    次に append_event が返るまで True のまま。新着が来なければ、原因が消えていても False に戻らない
-    （実際に書けることを確かめるまでは「記録している」と言わないため）。
+    consumer が次に処理したイベントの append_event が返るまで True のまま。新着が来なければ、原因が消えていても
+    False に戻らない（実際に書けることを確かめるまでは「記録している」と言わないため）。
+    POST /events の append_event は数えない（確かめのイベントを正史へ入れることを勧める形になるため）。
+    出口は C2 の再起動か、consumer への新着。
     """
     return _append_failures >= APPEND_FAILING_AFTER
 
