@@ -91,6 +91,10 @@ if (-not (Test-Path $DevEnvFile)) {
 
 # ── 1. .env を base として読み込み (強制上書き) ──
 # セッション横断の env 残留を防ぐため、ファイルを常に source of truth とする。
+# WHY: .env の C2_DB_PATH は本番 DB の場所なので、後の確認のために控える。前回の run_dev が残した値を .env の値と
+#      取り違えると、正しい .env.dev でも止まるので、読む間だけシェルの値を外す。
+$ShellDbPath = $env:C2_DB_PATH
+$env:C2_DB_PATH = $null
 $BaseEnvFile = Join-Path $RepoRoot ".env"
 if (Test-Path $BaseEnvFile) {
     Write-Host "[coral-chronicle/dev] .env を base として読み込み..." -ForegroundColor Gray
@@ -98,6 +102,8 @@ if (Test-Path $BaseEnvFile) {
 } else {
     Write-Host "[coral-chronicle/dev] .env が無いので .env.dev のみで起動" -ForegroundColor Gray
 }
+$BaseDbPath = $env:C2_DB_PATH
+if ($null -eq $BaseDbPath) { $env:C2_DB_PATH = $ShellDbPath }
 
 # ── 2. .env.dev で上書き (後勝ち) ──
 Write-Host "[coral-chronicle/dev] .env.dev で上書き中..." -ForegroundColor Cyan
@@ -113,8 +119,18 @@ Write-Host "  REDIS_CONSUMER_GROUP  = $env:REDIS_CONSUMER_GROUP"
 # ── 分離違反の安全チェック ──
 $ViolationFound = $false
 
-if ($env:C2_DB_PATH -eq "./data/c2.db" -or $env:C2_DB_PATH -eq ".\data\c2.db") {
-    Write-Warning "C2_DB_PATH が本番 DB (./data/c2.db) を指しています。dev の書き込みが本番 DB に混入します。"
+# WHY: 文字列のまま比べると data/c2.db や絶対パスを見逃し、dev の発話が本番 DB へ入る。追記のみの正史からは戻しにくい。
+#      C2 は作業ディレクトリ (上の Set-Location でリポのルート) から DB を解決するので、同じ基準の絶対パスで比べる。
+#      本番の場所は 2 つ: .env が指す場所と、C2 の既定の ./data/c2.db。-contains は大文字小文字を区別しない。
+$ProdDbPaths = @([IO.Path]::GetFullPath("./data/c2.db", $RepoRoot))
+if (-not [string]::IsNullOrWhiteSpace($BaseDbPath)) {
+    $ProdDbPaths += [IO.Path]::GetFullPath($BaseDbPath, $RepoRoot)
+}
+if ([string]::IsNullOrWhiteSpace($env:C2_DB_PATH)) {
+    Write-Warning "C2_DB_PATH が未設定か空です。未設定は本番 DB (./data/c2.db) へ向き、空の値は正史へ書けません。"
+    $ViolationFound = $true
+} elseif ($ProdDbPaths -contains [IO.Path]::GetFullPath($env:C2_DB_PATH, $RepoRoot)) {
+    Write-Warning "C2_DB_PATH が本番 DB ($($env:C2_DB_PATH)) を指しています。dev の書き込みが本番 DB に混入します。"
     $ViolationFound = $true
 }
 if ($env:C2_API_PORT -eq "8100") {

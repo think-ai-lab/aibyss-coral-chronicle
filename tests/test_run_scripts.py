@@ -198,6 +198,139 @@ def test_header_states_the_env_priority_the_script_implements(
     assert all(line.endswith(" -Override") for line in load_lines), load_lines
 
 
+# ─── run_dev.ps1 の分離の確認 ─────────────────────────────────────────
+
+
+@needs_pwsh
+@pytest.mark.parametrize(
+    ("base", "dev"),
+    [
+        pytest.param({}, {"C2_DB_PATH": "./data/c2.db"}, id="default_db"),
+        pytest.param({}, {"C2_DB_PATH": r".\data\c2.db"}, id="default_db_backslash"),
+        pytest.param({}, {"C2_DB_PATH": "data/c2.db"}, id="default_db_without_dot"),
+        pytest.param({}, {"C2_DB_PATH": r"data\c2.db"}, id="default_db_backslash_without_dot"),
+        pytest.param({}, {"C2_DB_PATH": "./data/../data/c2.db"}, id="default_db_dotdot"),
+        pytest.param({}, {"C2_DB_PATH": ".//data//c2.db"}, id="default_db_double_separator"),
+        pytest.param({}, {"C2_DB_PATH": "./DATA/C2.DB"}, id="default_db_upper_case"),
+        pytest.param({}, {"C2_DB_PATH": "{root}/data/c2.db"}, id="default_db_absolute"),
+        # .env が本番の場所を別に決めているとき
+        pytest.param({"C2_DB_PATH": "./data/prod.db"}, {"C2_DB_PATH": None}, id="base_value_no_dev_line"),
+        pytest.param({"C2_DB_PATH": "{root}/data/prod.db"}, {"C2_DB_PATH": None}, id="base_absolute_no_dev_line"),
+        pytest.param({"C2_DB_PATH": "./data/prod.db"}, {"C2_DB_PATH": "data/prod.db"}, id="base_value_other_spelling"),
+        pytest.param({"C2_DB_PATH": "./data/prod.db"}, {"C2_DB_PATH": "{root}/data/prod.db"}, id="base_value_absolute"),
+        # .env が別の場所でも、既定の場所は本番の置き場所
+        pytest.param({"C2_DB_PATH": "./data/prod.db"}, {"C2_DB_PATH": "data/c2.db"}, id="default_db_with_other_base"),
+    ],
+)
+def test_run_dev_stops_when_db_path_is_production(scene, base, dev):
+    """書き方によらず、.env の値か既定の data/c2.db と同じ場所なら止める。dev の発話が正史へ混ざると戻しにくい。"""
+    scene.set_lines(".env", base)
+    scene.set_lines(".env.dev", dev)
+
+    done = scene.run("run_dev.ps1")
+
+    _assert_stopped_before_uv(scene, done, "本番 DB")
+
+
+@needs_pwsh
+@pytest.mark.parametrize(
+    ("base", "dev"),
+    [
+        pytest.param({"C2_DB_PATH": None}, {"C2_DB_PATH": None}, id="no_line"),
+        pytest.param({}, {"C2_DB_PATH": ""}, id="empty"),
+        pytest.param({}, {"C2_DB_PATH": '"  "'}, id="blank"),
+    ],
+)
+def test_run_dev_stops_when_db_path_is_unset_or_empty(scene, base, dev):
+    """未設定は C2 の既定の本番 DB へ向き、空の値は正史へ書けないので止める。"""
+    scene.set_lines(".env", base)
+    scene.set_lines(".env.dev", dev)
+
+    done = scene.run("run_dev.ps1")
+
+    _assert_stopped_before_uv(scene, done, "C2_DB_PATH が未設定か空")
+
+
+@needs_pwsh
+def test_run_dev_starts_with_the_templates(scene):
+    """雛形どおりの .env と .env.dev は uv まで届き、分離された値で起動する。"""
+    done = scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(scene.uv_calls) == 1
+    assert "--port 8101" in scene.uv_calls[0]
+    assert scene.recorded("C2_DB_PATH") == "./data/c2-dev.db"
+    assert scene.recorded("REDIS_STREAM_KEY") == "aibyss:events-dev"
+    assert scene.recorded("REDIS_CONSUMER_GROUP") == "cg-c2-dev"
+
+
+@needs_pwsh
+def test_run_dev_starts_without_a_base_env_file(scene):
+    """.env は任意（案内のとおり）。.env.dev だけでも起動する。"""
+    (scene.root / ".env").unlink()
+
+    done = scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(scene.uv_calls) == 1
+
+
+@needs_pwsh
+def test_run_dev_starts_with_an_absolute_db_path_that_is_not_production(scene):
+    """本番と別の場所なら、絶対パスでも止めない。"""
+    scene.set_lines(".env.dev", {"C2_DB_PATH": "{root}/elsewhere/dev.db"})
+
+    done = scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert scene.recorded("C2_DB_PATH") == f"{scene.root.as_posix()}/elsewhere/dev.db"
+
+
+@needs_pwsh
+def test_run_dev_can_be_run_again_in_the_same_shell(scene):
+    """前回の run_dev が残した値を、.env の値（本番の場所）と取り違えない。
+
+    WHY: 同じ窓で Ctrl+C のあとに流し直すのはよくある操作。.env に行がないと、読んだ直後の値は前回の残りなので、
+    それを本番とみなすと正しい .env.dev で止まる。
+    """
+    scene.set_lines(".env", {"C2_DB_PATH": None})
+    scene.env = {"C2_DB_PATH": "./data/c2-dev.db"}
+
+    done = scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert scene.recorded("C2_DB_PATH") == "./data/c2-dev.db"
+
+
+@needs_pwsh
+def test_run_dev_file_wins_over_production_values_left_in_the_shell(scene):
+    """run_prod の後の同じシェルでも、.env.dev の値が勝つので止めない。"""
+    scene.env = {
+        "C2_DB_PATH": "./data/c2.db",
+        "C2_API_PORT": "8100",
+        "REDIS_STREAM_KEY": "aibyss:events",
+        "REDIS_CONSUMER_GROUP": "cg-c2",
+    }
+
+    done = scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert scene.recorded("C2_DB_PATH") == "./data/c2-dev.db"
+    assert scene.recorded("REDIS_STREAM_KEY") == "aibyss:events-dev"
+
+
+@needs_pwsh
+def test_run_dev_stops_on_the_default_db_left_in_the_shell(scene):
+    """どちらのファイルにも行がなければシェルの値が効くので、本番の場所なら止める。"""
+    scene.set_lines(".env", {"C2_DB_PATH": None})
+    scene.set_lines(".env.dev", {"C2_DB_PATH": None})
+    scene.env = {"C2_DB_PATH": "data/c2.db"}
+
+    done = scene.run("run_dev.ps1")
+
+    _assert_stopped_before_uv(scene, done, "本番 DB")
+
+
 # ─── run_prod.ps1 の分離の確認 ────────────────────────────────────────
 
 
