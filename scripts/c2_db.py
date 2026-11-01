@@ -318,7 +318,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
     # 1. --from の確認
     # WHY: 宛先を消してから読むと、使えない控えを渡したときに宛先が 0 バイトで残り、起動すると空の DB へ追記が始まる。
     #      宛先そのものを渡すと、写しが終わらないまま固まる。
-    if _comparable_db_path(src_path) == _comparable_db_path(dst_path):
+    if _same_db_file(src_path, dst_path):
         print(f"[c2-db] ERROR: --from is the same file as the target: {dst_path}", file=sys.stderr)
         print("[c2-db]        Pass a file from data/backups/. Nothing was changed.", file=sys.stderr)
         return 1
@@ -746,6 +746,28 @@ def _comparable_db_path(db_path: str | Path) -> str:
     return os.path.normcase(os.path.realpath(REPO_ROOT / db_path))
 
 
+def _same_db_file(left: str | Path, right: str | Path) -> bool:
+    """2 つのパスが同じ DB を指すかを返す。相対パスはリポルート基準。
+
+    WHY: パスの比較だけではハードリンクを見抜けない。名前が違っても実体は同じなので、dev のつもりの --hard-delete が
+    本番を空にする。両方のファイルがあるときは実体でも比べる。
+
+    Args:
+        left: C2_DB_PATH の値、または解決済みのパス。
+        right: 同上。
+
+    Returns:
+        同じなら True。
+    """
+    if _comparable_db_path(left) == _comparable_db_path(right):
+        return True
+    try:
+        return os.path.samefile(REPO_ROOT / left, REPO_ROOT / right)
+    except OSError:
+        # どちらかのファイルがまだない。パスが違い実体もなければ、同じファイルではない
+        return False
+
+
 def _declared_value(env_path: Path, key: str) -> str:
     """env ファイル自身に書かれた値を返す。空かキーがなければ空文字を返す。
 
@@ -796,7 +818,7 @@ def _require_base_env_applied(command: str) -> int:
 
     # (変数の名前, .env が期待する値, 実際に使う値)
     mismatches: list[tuple[str, str, str]] = []
-    if _comparable_db_path(expected_db) != _comparable_db_path(actual_db):
+    if not _same_db_file(expected_db, actual_db):
         mismatches.append(("C2_DB_PATH", str(_absolute_db_path(expected_db)), str(actual_db)))
     if expected_port != _port_value():
         mismatches.append(("C2_API_PORT", expected_port, _port_value()))
@@ -841,11 +863,11 @@ def _require_isolated_db(env_file: str, command: str) -> int:
     base_path = (REPO_ROOT / ".env").resolve()
     declared = _declared_db_path(env_path)
     actual = _resolve_db_path()
-    production_paths = {_comparable_db_path(DEFAULT_DB_PATH)}
+    production_paths = [DEFAULT_DB_PATH]
     if base_path.is_file():
         base_value = _declared_db_path(base_path)
         if base_value:
-            production_paths.add(_comparable_db_path(base_value))
+            production_paths.append(base_value)
 
     if not declared:
         reason = (
@@ -854,7 +876,7 @@ def _require_isolated_db(env_file: str, command: str) -> int:
         )
     elif _comparable_db_path(declared) != _comparable_db_path(actual):
         reason = f"C2_DB_PATH from {env_file} was not applied (is PYTHON_DOTENV_DISABLED set?)."
-    elif _comparable_db_path(actual) in production_paths:
+    elif any(_same_db_file(actual, path) for path in production_paths):
         reason = f"{env_file} points at the production DB."
     else:
         return 0

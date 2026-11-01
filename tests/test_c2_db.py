@@ -636,6 +636,94 @@ def test_junction_to_the_production_directory_still_stops(repo, operation):
     assert not (repo / "data" / "backups").exists()
 
 
+def _hard_link_or_skip(source: Path, link: Path) -> None:
+    """ハードリンクを作る。作れないファイルシステムならテストを飛ばす。"""
+    try:
+        os.link(source, link)
+    except OSError as exc:
+        pytest.skip(f"ハードリンクを作れない環境: {exc}")
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_hard_link_of_the_production_db_still_stops(repo, operation):
+    """本番 DB のハードリンクは、名前が違っても実体は本番なので止まる。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    link = repo / "data" / "c2-dev.db"
+    _hard_link_or_skip(prod_db, link)
+    _write_env(repo / ".env.dev", link)
+
+    rc = _run_operation(repo, ".env.dev", operation)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+    assert not (repo / "data" / "backups").exists()
+
+
+def test_hard_link_of_the_db_in_base_env_still_stops(repo):
+    """.env が別の場所を指していても、その DB のハードリンクなら止まる。"""
+    prod_db = repo / "data" / "prod.db"
+    _make_db(prod_db, "prod")
+    _write_env(repo / ".env", prod_db)
+    before = prod_db.read_bytes()
+    link = repo / "data" / "c2-dev.db"
+    _hard_link_or_skip(prod_db, link)
+    _write_env(repo / ".env.dev", link)
+
+    rc = _run_operation(repo, ".env.dev", "archive")
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+
+
+def test_restore_from_a_hard_link_of_the_target_stops(repo, monkeypatch, capsys):
+    """--from が宛先のハードリンクでも、同じファイルなので止まる（写しが終わらないまま固まらない）。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    _write_env(repo / ".env.dev", dev_db)
+    before = dev_db.read_bytes()
+    link = repo / "link-of-target.db"
+    _hard_link_or_skip(dev_db, link)
+
+    def must_not_copy(*_args) -> None:
+        raise AssertionError("宛先に触る前に止まるはず")
+
+    monkeypatch.setattr(c2_db, "_online_copy", must_not_copy)
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(link), "--yes"])
+
+    assert rc == 1
+    assert dev_db.read_bytes() == before
+    assert "same file" in capsys.readouterr().err
+
+
+def test_base_env_passes_when_the_shell_value_is_a_hard_link_of_the_same_db(repo, monkeypatch):
+    """--env .env で、シェルの値が .env の DB のハードリンクなら実体は同じ。別の宛先として止めない。"""
+    prod_db = repo / "data" / "c2.db"
+    link = repo / "data" / "another-name.db"
+    _hard_link_or_skip(prod_db, link)
+    monkeypatch.setenv("C2_DB_PATH", str(link))
+
+    rc = _run_operation(repo, ".env", "backup")
+
+    assert rc == 0
+
+
+def test_separate_files_with_the_same_contents_are_not_the_same_db(repo):
+    """中身が同じでも別のファイルなら本番ではない（dev を本番の写しから作る運用を止めない）。"""
+    prod_db = repo / "data" / "c2.db"
+    prod_before = prod_db.read_bytes()
+    dev_db = repo / "data" / "c2-dev.db"
+    dev_db.write_bytes(prod_before)
+    _write_env(repo / ".env.dev", dev_db)
+
+    rc = _run_operation(repo, ".env.dev", "archive")
+
+    assert rc == 0
+    assert _event_ids(dev_db) == []
+    assert prod_db.read_bytes() == prod_before
+
+
 # ─── 分離された DB を指しているとき、本番を明示したとき ──────────────────
 
 
