@@ -219,6 +219,7 @@ def test_backup_runs_without_env_file(repo, capsys):
         pytest.param("C2_TEST_OTHER_KEY=1\n", id="no_key"),
         pytest.param("# C2_DB_PATH=./data/c2-dev.db\n", id="commented_out"),
         pytest.param("C2_DB_PATH=\n", id="empty_value"),
+        pytest.param('C2_DB_PATH="   "\n', id="blank_value"),
         pytest.param("C2_DB_PATH\n", id="no_equals"),
         # python-dotenv は BOM をキーの一部として読むので、1 行目のキーは効かない
         pytest.param("﻿C2_DB_PATH=./data/c2-dev.db\n", id="bom_on_first_line"),
@@ -241,12 +242,14 @@ def test_operation_stops_when_env_file_does_not_set_db_path(repo, capsys, dev_en
 
 
 def test_error_names_the_production_db_it_would_have_hit(repo, capsys):
-    """キーがないときのエラーには、実際に書き換えていたはずの本番 DB のパスが出る。"""
+    """キーがないときのエラーには、止まった理由と、書き換えていたはずの本番 DB のパスが出る。"""
     (repo / ".env.dev").write_text("C2_TEST_OTHER_KEY=1\n", encoding="utf-8")
 
     _run_operation(repo, ".env.dev", "archive")
 
-    assert str(repo / "data" / "c2.db") in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert ".env.dev does not set C2_DB_PATH" in err
+    assert str(repo / "data" / "c2.db") in err
 
 
 @pytest.mark.parametrize("operation", OPERATIONS)
@@ -279,6 +282,29 @@ def test_operation_stops_when_dotenv_is_disabled(repo, monkeypatch, operation):
     assert prod_db.read_bytes() == before
     assert _event_ids(dev_db) == ["dev"]
     assert not (repo / "data" / "backups").exists()
+
+
+def test_operation_stops_when_shell_value_wins_over_env_file(repo, monkeypatch, capsys):
+    """読み込みが無効でシェルの C2_DB_PATH が残ると、本番でなくても .env.dev と違う DB なので止まる。
+
+    --env で指定したファイルの宛先だと思っている操作が、別の DB を書き換えないようにする。
+    """
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    _write_env(repo / ".env.dev", dev_db)
+    shell_db = repo / "data" / "from-shell.db"
+    _make_db(shell_db, "shell")
+    monkeypatch.setenv("C2_DB_PATH", str(shell_db))
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    rc = _run_operation(repo, ".env.dev", "archive")
+
+    assert rc == 1
+    assert _event_ids(shell_db) == ["shell"]
+    assert _event_ids(dev_db) == ["dev"]
+    err = capsys.readouterr().err
+    assert "was not applied" in err
+    assert str(shell_db) in err
 
 
 def test_operation_stops_when_env_file_points_at_default_db(repo):
@@ -353,6 +379,23 @@ def test_same_db_spelled_differently_on_windows_still_stops(repo, dev_value):
 
     assert rc == 1
     assert prod_db.read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="大文字小文字を区別しないのは Windows だけ")
+def test_case_difference_is_noticed_before_production_db_exists(repo):
+    """本番 DB がまだなくても、大文字小文字の違いで別物と見誤らない。
+
+    OS がファイルの実際の綴りへ直してくれるのは、ファイルがあるときだけ。restore はここへ
+    DB を作るので、dev のつもりの操作が本番の場所を埋めないようにする。
+    """
+    prod_db = repo / "data" / "prod.db"
+    (repo / ".env").write_text("C2_DB_PATH=./data/prod.db\n", encoding="utf-8")
+    (repo / ".env.dev").write_text("C2_DB_PATH=./data/PROD.DB\n", encoding="utf-8")
+
+    rc = _run_operation(repo, ".env.dev", "restore")
+
+    assert rc == 1
+    assert not prod_db.exists()
 
 
 # ─── 分離された DB を指しているとき、本番を明示したとき ──────────────────
