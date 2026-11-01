@@ -1434,6 +1434,19 @@ def test_restore_from_a_unc_path(repo, restore_target):
     assert _event_ids(restore_target) == ["backup"]
 
 
+def test_restore_from_a_file_next_to_the_target_keeps_the_source(repo, restore_target):
+    """宛先の隣にある控え（前回の中断の残りのような名前でも）を一時ファイルと取り違えて消さない。"""
+    source = restore_target.parent / f"{restore_target.stem}.restoring.db"
+    _make_db(source, "backup")
+    source_before = source.read_bytes()
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 0
+    assert _event_ids(restore_target) == ["backup"]
+    assert source.read_bytes() == source_before
+
+
 def test_source_check_only_reads(repo):
     """--from の確認は読み取り専用で開く。読み書きで開くと、ないファイルを作り、控えのジャーナルで控えを書き換えうる。"""
     missing = repo / "no-such-file.db"

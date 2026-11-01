@@ -344,10 +344,10 @@ def cmd_restore(args: argparse.Namespace) -> int:
             return 0
 
     # 4. 一時ファイルへ写して確かめる
-    # WHY: 名前を .db で終えて、中断で残っても data/*.db の .gitignore に入るようにする。
-    tmp_path = dst_path.with_name(f"{dst_path.stem}.restoring.db")
+    # WHY: 名前を .db で終えて、中断で残っても data/*.db の .gitignore に入るようにする。プロセス番号を入れるのは、
+    #      前回の中断の残りを --from に渡されたときに、その控えを一時ファイルと取り違えて消さないため。
+    tmp_path = dst_path.with_name(f"{dst_path.stem}.restoring-{os.getpid()}.db")
     try:
-        tmp_path.unlink(missing_ok=True)  # 前回の中断の残り
         _online_copy(src_path, tmp_path)
         problem = _db_file_problem(tmp_path)
         if problem is not None:
