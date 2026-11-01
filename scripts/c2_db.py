@@ -604,12 +604,33 @@ def _require_isolated_db(env_file: str, command: str) -> int:
     return 1
 
 
+def _report_env_load(loaded: bool, label: str, env_path: Path) -> None:
+    """env ファイルを読んだ結果を表示する。
+
+    WHY: load_dotenv は PYTHON_DOTENV_DISABLED が立っているときと中身が空のときに False を返す。
+    読めていないのに「読んだ」と出すと、宛先を調べるときの手がかりを誤らせる。
+
+    Args:
+        loaded: load_dotenv の戻り値。
+        label: 表示の区別（base / overlay）。
+        env_path: 読もうとしたファイル。
+    """
+    if loaded:
+        print(f"[c2-db] env loaded ({label}): {env_path}", file=sys.stderr)
+    else:
+        print(
+            f"[c2-db] warning: nothing loaded from {env_path} "
+            "(empty file, or PYTHON_DOTENV_DISABLED is set)",
+            file=sys.stderr,
+        )
+
+
 def _bootstrap_env(env_file: str) -> None:
     """.env (base) → 指定 env ファイル（あれば overlay）の順で読み込む。
 
     プロセス環境変数で既に設定済みの値は上書きしない（shell 直指定を尊重）。
     --env で base と異なるファイルを指定した場合のみ override=True で差分を反映。
-    reindex.py の _bootstrap_env と同じ挙動。
+    読む順と優先は reindex.py の _bootstrap_env と同じ。
     """
     try:
         from dotenv import load_dotenv
@@ -623,15 +644,13 @@ def _bootstrap_env(env_file: str) -> None:
 
     base_path = (REPO_ROOT / ".env").resolve()
     if base_path.is_file():
-        load_dotenv(base_path, override=False)
-        print(f"[c2-db] env loaded (base): {base_path}", file=sys.stderr)
+        _report_env_load(load_dotenv(base_path, override=False), "base", base_path)
 
     target_path = _resolve_env_path(env_file)
 
     if target_path != base_path:
         if target_path.is_file():
-            load_dotenv(target_path, override=True)
-            print(f"[c2-db] env loaded (overlay): {target_path}", file=sys.stderr)
+            _report_env_load(load_dotenv(target_path, override=True), "overlay", target_path)
         else:
             print(
                 f"[c2-db] warning: env file not found: {target_path}",

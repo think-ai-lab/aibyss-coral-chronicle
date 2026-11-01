@@ -414,3 +414,43 @@ def test_operation_passes_when_bom_is_on_a_comment_line(repo):
     assert rc == 0
     assert _event_ids(dev_db) == []
     assert prod_db.read_bytes() == before
+
+
+# ─── 「env loaded」の表示 ─────────────────────────────────────────────
+
+
+def test_env_loaded_is_shown_when_files_were_read(repo, capsys):
+    """実際に読めたときは、base と overlay の両方を「読んだ」と出す。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _write_env(repo / ".env.dev", dev_db)
+
+    c2_db.main(["--env", ".env.dev", "backup", "--output", str(repo / "out")])
+
+    err = capsys.readouterr().err
+    assert "env loaded (base)" in err
+    assert "env loaded (overlay)" in err
+
+
+def test_env_loaded_is_not_shown_when_dotenv_is_disabled(repo, monkeypatch, capsys):
+    """PYTHON_DOTENV_DISABLED で何も読んでいないのに「読んだ」とは出さず、警告する。"""
+    _write_env(repo / ".env.dev", repo / "data" / "c2-dev.db")
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    c2_db.main(["--env", ".env.dev", "backup", "--output", str(repo / "out")])
+
+    err = capsys.readouterr().err
+    assert "env loaded" not in err
+    assert "warning" in err
+    assert "PYTHON_DOTENV_DISABLED" in err
+
+
+def test_env_loaded_is_not_shown_for_empty_overlay(repo, capsys):
+    """空の .env.dev からは何も読めていないので、overlay を「読んだ」とは出さない。"""
+    (repo / ".env.dev").write_text("", encoding="utf-8")
+
+    c2_db.main(["--env", ".env.dev", "backup", "--output", str(repo / "out")])
+
+    err = capsys.readouterr().err
+    assert "env loaded (base)" in err
+    assert "env loaded (overlay)" not in err
+    assert "warning" in err
