@@ -243,6 +243,46 @@ def test_c2_db_comment_based_help_still_works(scene):
     assert scene.uv_calls == []
 
 
+# ─── [ ] を含むパス ───────────────────────────────────────────────────
+
+
+@pytest.fixture
+def bracket_scene(tmp_path) -> Scene:
+    """[ ] を含むパスに置いた場面を返す。PowerShell のパスの引数はワイルドカードとして読むので、ここが壊れやすい。"""
+    return Scene(tmp_path / "work[2026]" / "repo")
+
+
+@needs_pwsh
+@pytest.mark.parametrize("script", RUN_SCRIPTS)
+def test_run_script_reaches_uv_from_a_path_with_brackets(bracket_scene, script):
+    """[ ] を含む場所へ clone しても起動する。止まると窓にしか原因が出ず、aibyss start は「応答なし」とだけ言う。"""
+    done = bracket_scene.run(script)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(bracket_scene.uv_calls) == 1
+    # env ファイルも読めていること（読めないと雛形の値が uv に渡らない）
+    assert bracket_scene.recorded("REDIS_STREAM_KEY").startswith("aibyss:events")
+
+
+@needs_pwsh
+def test_run_script_stops_when_the_env_file_is_missing_from_a_path_with_brackets(bracket_scene):
+    """[ ] を含むパスでも、ファイルの有無を正しく判定する。"""
+    (bracket_scene.root / ".env.dev").unlink()
+
+    done = bracket_scene.run("run_dev.ps1")
+
+    _assert_stopped_before_uv(bracket_scene, done, ".env.dev が見つかりません")
+
+
+@needs_pwsh
+def test_c2_db_reaches_uv_from_a_path_with_brackets(bracket_scene):
+    """c2-db.ps1 も同じ。リポのルートへ移ってから uv を呼ぶ。"""
+    done = bracket_scene.run("c2-db.ps1", "backup", "prod")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert bracket_scene.uv_calls == ["run python -m scripts.c2_db --env .env backup"]
+
+
 # ─── run_dev.ps1 の分離の確認 ─────────────────────────────────────────
 
 

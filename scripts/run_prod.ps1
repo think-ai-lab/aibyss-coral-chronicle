@@ -31,8 +31,8 @@ function Import-DotEnvFile {
         [string]$Path,
         [switch]$Override
     )
-    if (-not (Test-Path $Path)) { return }
-    foreach ($rawLine in Get-Content $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    foreach ($rawLine in Get-Content -LiteralPath $Path) {
         $line = $rawLine.Trim()
         if (-not $line -or $line.StartsWith("#")) { continue }
         if ($line.StartsWith("export ")) {
@@ -77,11 +77,12 @@ function Import-DotEnvFile {
     }
 }
 
+# WHY: -LiteralPath を付ける。付けないと [ ] を含むパスをワイルドカードとして読み、そこへ clone した C2 が起動しない。
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-Set-Location $RepoRoot
+Set-Location -LiteralPath $RepoRoot
 
 $EnvFile = Join-Path $RepoRoot ".env"
-if (-not (Test-Path $EnvFile)) {
+if (-not (Test-Path -LiteralPath $EnvFile)) {
     Write-Error ".env が見つかりません。先に 'cp .env.example .env' を実行してください。"
     exit 1
 }

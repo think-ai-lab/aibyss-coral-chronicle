@@ -265,7 +265,8 @@ switch ($Command) {
 # ── リポルートに移動して uv 経由で実行 ──
 # WHY: uv run は CWD を pyproject.toml のあるディレクトリ基準で解決するため、
 #      明示的に Push-Location する。終了時 (try/finally) で必ず Pop-Location。
-Push-Location $RepoRoot
+#      -LiteralPath は [ ] を含むパスをワイルドカードとして読ませないため。
+Push-Location -LiteralPath $RepoRoot
 try {
     Write-Host "[c2-db] uv run $($pyArgs -join ' ')" -ForegroundColor Cyan
     & uv run @pyArgs

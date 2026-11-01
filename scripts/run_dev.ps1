@@ -43,8 +43,8 @@ function Import-DotEnvFile {
         [string]$Path,
         [switch]$Override
     )
-    if (-not (Test-Path $Path)) { return }
-    foreach ($rawLine in Get-Content $Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    foreach ($rawLine in Get-Content -LiteralPath $Path) {
         $line = $rawLine.Trim()
         if (-not $line -or $line.StartsWith("#")) { continue }
         if ($line.StartsWith("export ")) {
@@ -89,11 +89,12 @@ function Import-DotEnvFile {
     }
 }
 
+# WHY: -LiteralPath を付ける。付けないと [ ] を含むパスをワイルドカードとして読み、そこへ clone した C2 が起動しない。
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-Set-Location $RepoRoot
+Set-Location -LiteralPath $RepoRoot
 
 $DevEnvFile = Join-Path $RepoRoot ".env.dev"
-if (-not (Test-Path $DevEnvFile)) {
+if (-not (Test-Path -LiteralPath $DevEnvFile)) {
     Write-Error ".env.dev が見つかりません。先に 'cp .env.dev.example .env.dev' を実行してください。"
     exit 1
 }
@@ -105,7 +106,7 @@ if (-not (Test-Path $DevEnvFile)) {
 $ShellDbPath = $env:C2_DB_PATH
 $env:C2_DB_PATH = $null
 $BaseEnvFile = Join-Path $RepoRoot ".env"
-if (Test-Path $BaseEnvFile) {
+if (Test-Path -LiteralPath $BaseEnvFile) {
     Write-Host "[coral-chronicle/dev] .env を base として読み込み..." -ForegroundColor Gray
     Import-DotEnvFile -Path $BaseEnvFile -Override
 } else {
