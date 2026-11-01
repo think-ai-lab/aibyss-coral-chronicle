@@ -343,8 +343,10 @@ def _do_archive_and_init(db_path: Path, args: argparse.Namespace) -> int:
     # NOTE: init_db() は async なので asyncio.run で実行。
     # 遅延 import: env ロード後に実行することで、get_embedding_dim() 等の
     # env 参照関数が正しく動く。
+    # WHY: 解決済みのパスを渡す。省くと init_db は相対の C2_DB_PATH を作業ディレクトリ基準で開くので、
+    #      退避したのと別の場所に空の DB ができ、下の行が嘘になる。
     from coral_chronicle.db import init_db
-    asyncio.run(init_db())
+    asyncio.run(init_db(str(db_path)))
     print(f"[c2-db] OK: Initialized empty DB at {db_path}")
     return 0
 

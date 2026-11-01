@@ -66,6 +66,8 @@ def repo(tmp_path, monkeypatch) -> Iterator[Path]:
         見立てたリポルート。本番 DB は data/c2.db（C2_DB_PATH の既定値と同じ場所）。
     """
     monkeypatch.setattr(c2_db, "REPO_ROOT", tmp_path)
+    # WHY: 実リポのルートで流しても、相対パスの解決が誤ったときに実の data/ へ書かないようにする
+    monkeypatch.chdir(tmp_path)
     # C2 が動いているかの確認はソケットに触るので、止まっている扱いに固定する
     monkeypatch.setattr(c2_db, "_is_port_listening", lambda *_args, **_kwargs: False)
     monkeypatch.delenv("C2_DB_PATH")
@@ -458,6 +460,52 @@ def test_operation_passes_when_bom_is_on_a_comment_line(repo):
     assert rc == 0
     assert _event_ids(dev_db) == []
     assert prod_db.read_bytes() == before
+
+
+# ─── 作業ディレクトリによらないこと ───────────────────────────────────
+
+
+def test_fixture_keeps_the_working_directory_inside_the_temp_dir(repo):
+    """テストの操作は一時ディレクトリの中で流す。実リポのルートで流しても実の data/ に届かないように。"""
+    assert Path.cwd().resolve() == repo.resolve()
+
+
+def test_archive_recreates_the_db_under_repo_root_not_the_working_directory(repo, monkeypatch, capsys):
+    """相対の C2_DB_PATH でも、空の DB は退避したのと同じリポのルート基準の場所に作る。
+
+    WHY: 作り直しだけが作業ディレクトリ基準だと、別の場所から流したときに宛先の DB はないまま別の場所に空の DB ができ、
+    「宛先を初期化した」と嘘を言う。作業ディレクトリに同じ名前の DB があれば、それを開いて次元の違う vec テーブルを作り直す。
+    """
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    (repo / ".env.dev").write_text("C2_DB_PATH=./data/c2-dev.db\n", encoding="utf-8")
+    elsewhere = repo / "elsewhere"
+    decoy = elsewhere / "data" / "c2-dev.db"
+    _make_db(decoy, "decoy")
+    decoy_before = decoy.read_bytes()
+    monkeypatch.chdir(elsewhere)
+
+    rc = c2_db.main(["--env", ".env.dev", "delete", "--yes"])
+
+    assert rc == 0
+    assert _event_ids(dev_db) == []
+    assert decoy.read_bytes() == decoy_before
+    assert str(dev_db) in capsys.readouterr().out
+
+
+def test_archive_does_not_create_anything_in_the_working_directory(repo, monkeypatch):
+    """別の場所から流しても、作業ディレクトリに data/ を作らない。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    (repo / ".env.dev").write_text("C2_DB_PATH=./data/c2-dev.db\n", encoding="utf-8")
+    elsewhere = repo / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    rc = c2_db.main(["--env", ".env.dev", "delete", "--yes"])
+
+    assert rc == 0
+    assert list(elsewhere.iterdir()) == []
 
 
 # ─── 「env loaded」の表示 ─────────────────────────────────────────────
