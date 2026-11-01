@@ -6,7 +6,10 @@ import asyncio
 import contextlib
 import copy
 import json
+import logging
 import os
+import sqlite3
+import stat
 import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -1109,3 +1112,96 @@ async def test_lifespan_stops_when_workspace_is_not_a_sibling(
     monkeypatch.setattr(db, "__file__", str(tmp_path / "repo" / "src" / "pkg" / "db.py"))
 
     await _assert_lifespan_refuses_to_start(*stoppable_lifespan)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# lifespan: 書けない DB の C2 は起動しない
+# ═══════════════════════════════════════════════════════════════════
+
+
+@pytest_asyncio.fixture
+async def existing_db(stoppable_lifespan, readable_schema) -> Path:
+    """スキーマを読める状態で、C2_DB_PATH に init_db 済みの DB を置いて、そのパスを返す。"""
+    from coral_chronicle.db import init_db
+
+    await init_db()
+    return Path(os.environ["C2_DB_PATH"])
+
+
+@pytest.fixture
+def read_only_db(existing_db):
+    """existing_db に読み取り専用の属性を立てて返す。テストの後は掃除で消せるように戻す。"""
+    existing_db.chmod(stat.S_IREAD)
+    if os.access(existing_db, os.W_OK):
+        existing_db.chmod(stat.S_IWRITE | stat.S_IREAD)
+        pytest.skip("読み取り専用の属性が効かない環境（root など）")
+    yield existing_db
+    existing_db.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+async def test_lifespan_stops_when_db_is_read_only(stoppable_lifespan, read_only_db):
+    """読み取り専用の DB は動き出す前に止める。
+
+    WHY: init_db は既存のテーブルに書かないので通る。動かすと 200 ok のまま次の 3 件を ack で失い、連続失敗の数は
+    プロセスの中にしかないので、再起動すると原因が残ったまま 200 へ戻る。
+    """
+    app, lifespan = stoppable_lifespan
+    before = read_only_db.read_bytes()
+
+    with pytest.raises(RuntimeError, match="読み取り専用") as excinfo:
+        async with lifespan(app):
+            pytest.fail("読み取り専用の DB で起動した")
+
+    assert str(read_only_db) in str(excinfo.value)
+    assert app.state.consumer_task is None
+    assert read_only_db.read_bytes() == before
+
+
+async def test_lifespan_starts_with_a_writable_db_and_does_not_change_it(stoppable_lifespan, existing_db):
+    """書ける DB は起動する。確かめる文は 0 行の更新なので、ファイルは変えない。"""
+    app, lifespan = stoppable_lifespan
+    before = existing_db.read_bytes()
+
+    async with lifespan(app):
+        assert app.state.consumer_task is not None
+
+    assert existing_db.read_bytes() == before
+
+
+async def test_lifespan_creates_a_new_db_and_starts(stoppable_lifespan, readable_schema):
+    """DB がまだない最初の起動は、作ってから確かめるので止まらない。"""
+    app, lifespan = stoppable_lifespan
+
+    async with lifespan(app):
+        assert app.state.consumer_task is not None
+
+    assert Path(os.environ["C2_DB_PATH"]).exists()
+
+
+async def test_lifespan_starts_with_a_warning_when_db_is_locked(stoppable_lifespan, existing_db, caplog):
+    """ロック中は止めず、警告だけ出す。別プロセスの保守などで一時的なことがあり、続けば append_failing が知らせる。"""
+    app, lifespan = stoppable_lifespan
+    holder = sqlite3.connect(existing_db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with caplog.at_level(logging.WARNING, logger="coral_chronicle.main"):
+            async with lifespan(app):
+                assert app.state.consumer_task is not None
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+    assert "ロック" in caplog.text
+    assert str(existing_db) in caplog.text
+
+
+async def test_lifespan_stops_when_db_path_is_empty(stoppable_lifespan, readable_schema, monkeypatch):
+    """C2_DB_PATH= は接続ごとに別の一時 DB になり、全イベントの記録に失敗する。これも動き出す前に止める。"""
+    app, lifespan = stoppable_lifespan
+    monkeypatch.setenv("C2_DB_PATH", "")
+
+    with pytest.raises(RuntimeError, match="DB に書けない"):
+        async with lifespan(app):
+            pytest.fail("空の C2_DB_PATH で起動した")
+
+    assert app.state.consumer_task is None

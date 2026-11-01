@@ -102,6 +102,8 @@ INFO  coral_chronicle.main: Embedding Deriver タスク起動
 
 スキーマを読めない C2 は、DB を開く前に止まる（読めないまま動くと全イベントの記録に失敗し続けるので）。`Event Envelope スキーマを読めないので C2 を起動しません` と出たら、`AIBYSS_SCHEMA_PATH` にスキーマファイルの絶対パスを設定するか、`aibyss-workspace` を兄弟ディレクトリに clone する。
 
+書けない DB でも同じ理由で止まる。`DB に書けないので C2 を起動しません` と出たら、ファイルの読み取り専用の属性と権限を確かめるか、`C2_DB_PATH` を直す。ロック中は一時的なことがあるので止めず、警告だけ出して起動する。
+
 ---
 
 ## REST API

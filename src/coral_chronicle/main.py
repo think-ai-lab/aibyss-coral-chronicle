@@ -21,12 +21,13 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
+import aiosqlite
 import uvicorn
 from fastapi import FastAPI
 
 from .api import router
 from .bus import consume_loop
-from .db import _get_validator, init_db
+from .db import _db_path, _get_validator, init_db
 from .log_setup import log_requests_middleware, setup_logging
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,39 @@ def _require_readable_schema() -> None:
         ) from exc
 
 
+async def _require_writable_db() -> None:
+    """
+    DB に書けることを確かめ、読み取り専用などで書けなければ起動を止める。
+
+    WHY: init_db は既存のテーブルに書かないので、読み取り専用の DB でも通る。動き出すと 200 ok を返したまま、
+    次の 3 件を ack で失うまで誰も気づかない。連続失敗の数はプロセスの中にしかないので、再起動すると
+    原因が残ったまま 200 へ戻ってしまう。
+
+    0 行の更新で確かめる。BEGIN IMMEDIATE は読み取り専用の DB でも成功するので使えない。この更新は書き込みの
+    経路を通るが、ファイルは変えない。
+
+    ロックでは止めない。別プロセスの保守などで一時的なことがあり、続けば GET /health の append_failing が知らせる。
+
+    Raises:
+        RuntimeError: DB に書けない（読み取り専用の属性や権限など、ロック以外の理由）。
+    """
+    path = _db_path()
+    # WHY: 確かめるだけなので、ロックを既定の 5 秒も待たない
+    async with aiosqlite.connect(path, timeout=1) as db:
+        try:
+            await db.execute("UPDATE raw_events SET ver = ver WHERE 0")
+        except aiosqlite.OperationalError as exc:
+            if "locked" in str(exc):
+                logger.warning("DB がロックされているので、書けるかを確かめられませんでした: %s", path)
+                return
+            raise RuntimeError(
+                f"DB に書けないので C2 を起動しません: {path}"
+                " ファイルの読み取り専用の属性と権限を確かめるか、C2_DB_PATH を直してください。"
+                f" 原因: {exc}"
+            ) from exc
+        await db.rollback()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ── ロギング初期化 (最優先、他のログを拾うため) ──────────────────
@@ -62,6 +96,7 @@ async def lifespan(app: FastAPI):
     # ── 起動時 ────────────────────────────────────────────────────
     _require_readable_schema()
     await init_db()
+    await _require_writable_db()
 
     # Redis Streams Consumer をバックグラウンドで起動する
     consumer_task = asyncio.create_task(consume_loop(), name="bus-consumer")
