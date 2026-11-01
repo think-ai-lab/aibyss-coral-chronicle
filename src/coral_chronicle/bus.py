@@ -104,7 +104,11 @@ _append_failures = 0
 
 
 def _record_append_returned() -> None:
-    """append_event が返ったことを記録する（重複も含む）。連続失敗はここで途切れる。"""
+    """
+    append_event が返ったことを記録する。連続失敗はここで途切れる。
+
+    重複も含む。重複は読み取りだけで返るので書けることの証明にはならないが、DB には届いている。
+    """
     global _append_failures
     _append_failures = 0
 
