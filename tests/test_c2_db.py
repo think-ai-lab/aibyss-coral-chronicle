@@ -9,6 +9,7 @@ restore / delete は、指定の env ファイルがないとき、またはそ�
 実の .env を読まないよう、REPO_ROOT を一時ディレクトリへ差し替えて流す。
 """
 
+import asyncio
 import os
 import shlex
 import sqlite3
@@ -17,6 +18,9 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+import sqlite_vec
+
+from coral_chronicle import db as chronicle_db
 
 # scripts/ を import 可能にする
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -727,6 +731,210 @@ def test_hard_delete_dry_run_without_filter_does_not_ask(repo, monkeypatch):
 
     assert rc == 0
     assert prod_db.read_bytes() == before
+
+
+# ─── sqlite-vec の仮想テーブルを持つ、実物の形の DB ──────────────────────
+
+
+def _make_real_db(path: Path, events: list[tuple[str, str]]) -> None:
+    """init_db と insert_embedding で、実物と同じ形の DB を作る（raw_events_vec は vec0 の仮想テーブル）。
+
+    WHY: _make_db の DB には raw_events_vec がないので、拡張を読み込まない実装でも緑になる。
+
+    Args:
+        path: DB の置き場所。
+        events: (event_id, stream_id) の一覧。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    asyncio.run(chronicle_db.init_db(str(path)))
+    conn = sqlite3.connect(path)
+    try:
+        for index, (event_id, stream_id) in enumerate(events):
+            conn.execute(
+                "INSERT INTO raw_events (event_id, ver, ts, stream_id, session_id, trace_id, type, source,"
+                " payload, ingested_at, stream_idx)"
+                " VALUES (?, '0.1', '2026-01-01T00:00:00.000Z', ?, 'ses', 'tr', 'utterance.final', 'lab-lounge',"
+                " '{\"text\": \"t\"}', '2026-01-01T00:00:00.000Z', ?)",
+                (event_id, stream_id, index),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    dim = chronicle_db.get_embedding_dim()
+    for index, (event_id, _stream_id) in enumerate(events):
+        vector = [1.0 if position == index else 0.0 for position in range(dim)]
+        asyncio.run(chronicle_db.insert_embedding(event_id, vector, db_path=str(path)))
+
+
+def _rows_by_table(path: Path) -> dict[str, list[str]]:
+    """raw_events, embeddings, raw_events_vec の event_id を返す（vec は拡張を読み込んだ接続で読む）。"""
+    conn = sqlite3.connect(path)
+    try:
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        return {
+            table: sorted(row[0] for row in conn.execute(f"SELECT event_id FROM {table}"))
+            for table in ("raw_events", "embeddings", "raw_events_vec")
+        }
+    finally:
+        conn.close()
+
+
+def _table_names(path: Path) -> list[str]:
+    """DB にあるテーブルの名前を返す。拡張なしで読める。"""
+    conn = sqlite3.connect(path)
+    try:
+        return [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def real_dev_db(repo) -> Path:
+    """.env.dev が指す、実物の形の dev DB を返す。e1 は stream-a、e2 は stream-b。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_real_db(dev_db, [("e1", "stream-a"), ("e2", "stream-b")])
+    _write_env(repo / ".env.dev", dev_db)
+    return dev_db
+
+
+def _break_vec_load_with_error(monkeypatch) -> None:
+    """拡張の読み込みを失敗させる。"""
+
+    def fail(_conn) -> None:
+        raise sqlite3.OperationalError("simulated: cannot load the extension")
+
+    monkeypatch.setattr(sqlite_vec, "load", fail)
+
+
+def _break_vec_load_with_missing_package(monkeypatch) -> None:
+    """sqlite_vec を import できなくする。"""
+    monkeypatch.setitem(sys.modules, "sqlite_vec", None)
+
+
+def _break_vec_load_silently(monkeypatch) -> None:
+    """読み込んだつもりで何もしない。後の文が no such module: vec0 で失敗する。"""
+    monkeypatch.setattr(sqlite_vec, "load", lambda _conn: None)
+
+
+VEC_LOAD_FAILURES = [
+    pytest.param(_break_vec_load_with_error, id="load_error"),
+    pytest.param(_break_vec_load_with_missing_package, id="no_package"),
+    pytest.param(_break_vec_load_silently, id="no_such_module"),
+]
+
+
+def test_hard_delete_removes_the_vectors_of_the_deleted_events(repo, real_dev_db, capsys):
+    """個人情報の除去で消した発話のベクトルも消える。残ると KNN の枠を占め、生きている文書が見つからなくなる。"""
+    rc = c2_db.main(["--env", ".env.dev", "delete", "--hard-delete", "--stream-id", "stream-a", "--yes"])
+
+    assert rc == 0
+    assert _rows_by_table(real_dev_db) == {"raw_events": ["e2"], "embeddings": ["e2"], "raw_events_vec": ["e2"]}
+    captured = capsys.readouterr()
+    assert "raw_events_vec deleted: 1" in captured.out
+    assert "raw_events_vec skip" not in captured.err
+
+
+def test_hard_delete_of_everything_removes_all_vectors(repo, real_dev_db, monkeypatch):
+    """全削除でも vec まで空になる。"""
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "DELETE ALL")
+
+    rc = c2_db.main(["--env", ".env.dev", "delete", "--hard-delete", "--yes"])
+
+    assert rc == 0
+    assert _rows_by_table(real_dev_db) == {"raw_events": [], "embeddings": [], "raw_events_vec": []}
+
+
+@pytest.mark.parametrize("break_load", VEC_LOAD_FAILURES)
+def test_hard_delete_fails_and_changes_nothing_when_vec_cannot_be_loaded(repo, real_dev_db, monkeypatch, capsys, break_load):
+    """モジュールを読めなければ、ベクトルを残したまま OK とは言わず、何も消さずに失敗で終わる。"""
+    before = real_dev_db.read_bytes()
+    break_load(monkeypatch)
+
+    rc = c2_db.main(["--env", ".env.dev", "delete", "--hard-delete", "--stream-id", "stream-a", "--yes"])
+
+    assert rc == 1
+    assert real_dev_db.read_bytes() == before
+    assert "ERROR" in capsys.readouterr().err
+
+
+def test_hard_delete_rolls_back_everything_when_a_later_step_fails(repo, real_dev_db, capsys):
+    """途中で失敗したら、先に消した embeddings と vec も全部戻る（単一トランザクション）。"""
+    conn = sqlite3.connect(real_dev_db)
+    conn.execute(
+        "CREATE TRIGGER block_raw_delete BEFORE DELETE ON raw_events BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"
+    )
+    conn.commit()
+    conn.close()
+    before = _rows_by_table(real_dev_db)
+
+    rc = c2_db.main(["--env", ".env.dev", "delete", "--hard-delete", "--stream-id", "stream-a", "--yes"])
+
+    assert rc == 1
+    assert _rows_by_table(real_dev_db) == before
+    assert "simulated failure" in capsys.readouterr().err
+
+
+def test_hard_delete_works_without_the_extension_on_a_db_without_vec_table(repo, monkeypatch):
+    """sqlite-vec を使えない環境で作った DB には raw_events_vec がないので、拡張がなくても止めない。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    _write_env(repo / ".env.dev", dev_db)
+    _break_vec_load_with_missing_package(monkeypatch)
+
+    rc = c2_db.main(["--env", ".env.dev", "delete", "--hard-delete", "--stream-id", "s", "--yes"])
+
+    assert rc == 0
+    assert _event_ids(dev_db) == []
+
+
+def test_backup_no_embeddings_strips_derived_data(repo, real_dev_db):
+    """実物の形の DB でも軽量版を作れる。正史は残り、派生データだけが消え、元の DB は変わらない。"""
+    source_before = real_dev_db.read_bytes()
+    output_dir = repo / "out"
+
+    rc = c2_db.main(["--env", ".env.dev", "backup", "--no-embeddings", "--output", str(output_dir)])
+
+    assert rc == 0
+    files = list(output_dir.iterdir())
+    assert len(files) == 1
+    assert files[0].name.startswith("c2-dev_") and files[0].name.endswith("_no-embeddings.db")
+    assert not [name for name in _table_names(files[0]) if name.startswith("raw_events_vec")]
+    conn = sqlite3.connect(files[0])
+    try:
+        assert sorted(row[0] for row in conn.execute("SELECT event_id FROM raw_events")) == ["e1", "e2"]
+        assert conn.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert real_dev_db.read_bytes() == source_before
+
+
+@pytest.mark.parametrize("break_load", VEC_LOAD_FAILURES)
+def test_backup_no_embeddings_leaves_no_file_when_it_cannot_strip(repo, real_dev_db, monkeypatch, capsys, break_load):
+    """取り除けなければ、名前は軽量版で中身は全部入りのファイルも、一時ファイルも残さない。"""
+    source_before = real_dev_db.read_bytes()
+    output_dir = repo / "out"
+    break_load(monkeypatch)
+
+    rc = c2_db.main(["--env", ".env.dev", "backup", "--no-embeddings", "--output", str(output_dir)])
+
+    assert rc == 1
+    assert list(output_dir.iterdir()) == []
+    assert real_dev_db.read_bytes() == source_before
+    assert "ERROR" in capsys.readouterr().err
+
+
+def test_plain_backup_of_a_real_db_keeps_everything(repo, real_dev_db):
+    """素の backup は全部入りのまま写す（拡張は要らない）。"""
+    output_dir = repo / "out"
+
+    rc = c2_db.main(["--env", ".env.dev", "backup", "--output", str(output_dir)])
+
+    assert rc == 0
+    files = list(output_dir.iterdir())
+    assert len(files) == 1
+    assert _rows_by_table(files[0]) == _rows_by_table(real_dev_db)
 
 
 # ─── 作業ディレクトリによらないこと ───────────────────────────────────

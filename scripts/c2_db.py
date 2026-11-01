@@ -164,6 +164,69 @@ def _online_copy(src_path: Path, dst_path: Path) -> None:
         src_conn.close()
 
 
+# sqlite-vec を読み込めないときに出る例外。ImportError はパッケージがない、AttributeError は拡張の読み込みに
+# 対応しない Python、sqlite3.Error は読み込みの失敗か、DB として開けないとき。
+_VEC_LOAD_ERRORS = (ImportError, AttributeError, sqlite3.Error)
+
+
+def _connect_with_vec(db_path: Path) -> sqlite3.Connection:
+    """DB を開き、raw_events_vec があれば sqlite-vec を読み込んだ接続を返す。
+
+    WHY: raw_events_vec は vec0 の仮想テーブルなので、拡張を読み込んでいない接続では DELETE も DROP も
+    no such module: vec0 で失敗する。テーブルがない DB（sqlite-vec を使えない環境で作った DB）は拡張が要らないので、
+    読み込めなくても止めない。
+
+    Args:
+        db_path: 開く DB。
+
+    Returns:
+        呼び出し側が閉じる接続。
+
+    Raises:
+        ImportError, AttributeError, sqlite3.Error: テーブルがあるのに拡張を読み込めないとき、または DB として開けないとき。
+    """
+    conn = sqlite3.connect(str(db_path))
+    try:
+        has_vec_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'raw_events_vec'"
+        ).fetchone()
+        if has_vec_table:
+            import sqlite_vec
+
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            # 拡張の読み込みは使い終わったら閉じる（db.py の _ensure_vec_extension と同じ）
+            conn.enable_load_extension(False)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _strip_embeddings(db_path: Path) -> None:
+    """DB の写しから派生データを取り除いて軽量化する。
+
+    raw_events_vec (vec0 仮想テーブル) は派生情報なので DROP しても安全。
+    必要なら scripts/reindex.py --force で再生成可能。
+
+    Args:
+        db_path: 書き換えてよい写し。
+
+    Raises:
+        ImportError, AttributeError, sqlite3.Error: _connect_with_vec と同じ。取り除く文の失敗も sqlite3.Error で出る。
+    """
+    conn = _connect_with_vec(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM embeddings")
+        # raw_events_vec が存在しないこともあるので IF EXISTS
+        cur.execute("DROP TABLE IF EXISTS raw_events_vec")
+        conn.commit()
+        cur.execute("VACUUM")  # ファイルサイズを切り詰める
+    finally:
+        conn.close()
+
+
 def _delete_db_sidecars(db_path: Path) -> None:
     """DB ファイルに付随する WAL / SHM / journal ファイルがあれば削除する。
 
@@ -200,23 +263,26 @@ def cmd_backup(args: argparse.Namespace) -> int:
     print(f"[c2-db] Backing up: {src_path} ({_format_size(src_path)})")
     print(f"[c2-db]      → {dst_path}")
 
-    _online_copy(src_path, dst_path)
-
     if args.no_embeddings:
-        # 派生データを削除して軽量化。
-        # raw_events_vec (vec0 仮想テーブル) は派生情報なので DROP しても安全。
-        # 必要なら scripts/reindex.py --force で再生成可能。
-        conn = sqlite3.connect(str(dst_path))
+        # WHY: 途中で失敗したときに、名前は軽量版なのに中身は全部入りのファイルを残さない。
+        #      一時名で取り除いてから本来の名前へ変え、失敗したら一時ファイルを消す。
+        tmp_path = dst_path.with_name(f"{dst_path.name}.tmp")
         try:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM embeddings")
-            # raw_events_vec が存在しないこともあるので IF EXISTS
-            cur.execute("DROP TABLE IF EXISTS raw_events_vec")
-            conn.commit()
-            cur.execute("VACUUM")  # ファイルサイズを切り詰める
+            _online_copy(src_path, tmp_path)
+            _strip_embeddings(tmp_path)
+            os.replace(tmp_path, dst_path)
+        except (*_VEC_LOAD_ERRORS, OSError) as exc:
+            print(
+                f"[c2-db] ERROR: could not strip embeddings, so no backup was written: {exc}",
+                file=sys.stderr,
+            )
+            return 1
         finally:
-            conn.close()
+            tmp_path.unlink(missing_ok=True)
+            _delete_db_sidecars(tmp_path)
         print("[c2-db] Stripped embeddings + raw_events_vec (use reindex.py to regenerate)")
+    else:
+        _online_copy(src_path, dst_path)
 
     print(f"[c2-db] OK: backed up to {dst_path} ({_format_size(dst_path)})")
     return 0
@@ -370,9 +436,10 @@ def _do_archive_and_init(db_path: Path, args: argparse.Namespace) -> int:
 def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
     """真の DELETE 文を発行する（append-only 違反、確認必須）。
 
-    削除順序: raw_events_vec → embeddings → raw_events
-        派生データ（vec / embeddings）を先に消すことで、外部参照の整合性を保つ。
-        単一トランザクション内で実行し、途中で失敗したら全ロールバック。
+    削除順序: embeddings → raw_events_vec → raw_events
+        派生データ（embeddings / vec）を先に消すことで、外部参照の整合性を保つ。
+        単一トランザクション内で実行し、途中で失敗したら全ロールバックして exit 1 で終わる。
+        raw_events_vec があるのに sqlite-vec を読み込めないときも、何も消さずに exit 1 で終わる。
     """
     if not db_path.exists():
         print(f"[c2-db] ERROR: DB does not exist: {db_path}", file=sys.stderr)
@@ -394,7 +461,16 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
     has_filter = bool(where_parts)
     where_clause = (" WHERE " + " AND ".join(where_parts)) if has_filter else ""
 
-    conn = sqlite3.connect(str(db_path))
+    try:
+        conn = _connect_with_vec(db_path)
+    except _VEC_LOAD_ERRORS as exc:
+        print(
+            f"[c2-db] ERROR: could not open the DB with sqlite-vec, so raw_events_vec cannot be changed: {exc}",
+            file=sys.stderr,
+        )
+        print("[c2-db]        Nothing was deleted.", file=sys.stderr)
+        return 1
+
     try:
         cur = conn.cursor()
 
@@ -482,8 +558,9 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
                 )
                 embeddings_deleted += cur.rowcount
 
-                # raw_events_vec は仮想テーブル。sqlite-vec が未ロードなら存在しない
-                # こともあるので OperationalError は握り潰す。
+                # raw_events_vec は仮想テーブル。sqlite-vec を使えない環境で作った DB にはない。
+                # WHY: 無視するのは「テーブルがない」だけ。no such module などを握りつぶすと、消したはずの
+                #      発話のベクトルが残ったまま OK で終わる。それ以外は外へ投げて全部戻す。
                 try:
                     cur.execute(
                         f"DELETE FROM raw_events_vec WHERE event_id IN ({placeholders})",
@@ -491,7 +568,8 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
                     )
                     vec_deleted += cur.rowcount
                 except sqlite3.OperationalError as exc:
-                    # "no such table: raw_events_vec" 系は無視
+                    if "no such table" not in str(exc):
+                        raise
                     print(
                         f"[c2-db] NOTE: raw_events_vec skip ({exc})",
                         file=sys.stderr,
@@ -511,6 +589,9 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
         print(f"[c2-db]   embeddings     deleted: {embeddings_deleted}")
         print(f"[c2-db]   raw_events_vec deleted: {vec_deleted}")
         print("[c2-db] HINT: Run sqlite VACUUM to reclaim space if needed.")
+    except sqlite3.Error as exc:
+        print(f"[c2-db] ERROR: hard delete failed. Nothing was deleted: {exc}", file=sys.stderr)
+        return 1
     finally:
         conn.close()
 
