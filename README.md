@@ -7,11 +7,12 @@ append-only RAW store に保存し、タイムライン取得・意味検索 (se
 
 > 深海×AI の探求で「潜った記録」を失わないための層。崩れない配信の裏で、改善が回る運用を支える。
 
-> **実装状況** (2026-05-25):
+> **実装状況** (2026-11-01):
 > - Walking Skeleton (Step 2-3) 完了
 > - Sprint Axis B: `/retrieve` (LIKE 検索) + `/retrieve/recent` (時系列リコール) 実装済み
 > - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み（モデル切替 .env 対応・ログ改善）
-> - テスト: **121 passed**
+> - `/health`: consumer が記録を続けているかを返す稼働確認を実装済み
+> - テスト: **142 passed**
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[V2 = aibyss-nautilus-v2](https://github.com/think-ai-lab/aibyss-nautilus-v2)（HUD）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
@@ -111,6 +112,7 @@ INFO  coral_chronicle.main: Embedding Deriver タスク起動
 | `GET /timeline` | stream_idx ASC でイベント一覧を返す |
 | `GET /retrieve` | RAG 用の意味検索 (v0.2: sqlite-vec + voyage、fallback: LIKE) |
 | `GET /retrieve/recent` | 会話履歴の時系列取得 (直近 N 件) |
+| `GET /health` | consumer が記録を続けているか (起動確認・点検用) |
 
 ### GET /retrieve (意味検索)
 
@@ -147,6 +149,30 @@ Response 200:
 
 - `stream_id` 指定時: そのストリーム内の直近 N 件
 - `stream_id` 未指定時: 全ストリーム横断 (セッションまたぎメモリ)
+
+### GET /health (稼働確認)
+
+歴史書が記録を続けているかを返す。ポートが listen しているかだけでは判定にならない（consumer のタスクが落ちても API は応答を続ける）ので、consumer タスクの生死と、最後に `XREADGROUP` が成功してからの経過秒数で判定する。新着なしの空応答（約 2 秒ごと）も成功に数えるので、発話がない間も `ok` のままになる。
+
+```powershell
+curl.exe -i http://127.0.0.1:8100/health   # 開発プロファイルは 8101
+```
+
+| 状態 | HTTP | 本文の例 |
+|------|------|------|
+| `REDIS_URL` が空（consumer を動かさない構成） | 200 | `{"status":"disabled"}` |
+| タスクが生きていて、最後の読み取り成功から 10 秒以内 | 200 | `{"status":"ok","last_read_age_sec":0.842}` |
+| タスクが終了している、または起動していない | 503 | `{"status":"degraded","reason":"consumer_stopped","last_read_age_sec":12.31}` |
+| タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない | 503 | `{"status":"degraded","reason":"consumer_stale","last_read_age_sec":null}` |
+
+`last_read_age_sec` は小数の秒数で、まだ一度も読めていなければ `null`。
+
+**503 のとき**:
+
+- **`consumer_stale`**: タスクは動いているが読めていない。Redis が動いているかを確かめる（`aibyss-workspace` で `docker compose ps redis`）。Redis が戻れば再起動なしで 200 に戻るが、Redis のデータごと消えて Consumer Group がなくなったときは C2 の再起動が要る。
+- **`consumer_stopped`**: タスクが終了していて、自動では戻らない。C2 のログで原因を確かめ、Redis を起動してから C2 を再起動する。Redis がない状態で C2 を起動したときもここに入る。
+
+> 起動直後は、最初の読み取りが返るまで（新着がなければ約 2 秒）`consumer_stale` になる。起動確認に使うときは 1 回の 503 で失敗と決めず、数秒リトライする。
 
 ---
 
@@ -191,15 +217,16 @@ uv run python -m scripts.reindex
 
 ```bash
 uv run pytest -v
-# 121 passed (2026-04-12 時点)
+# 142 passed (2026-11-01 時点)
 ```
 
 テスト内訳:
 
 | ファイル | テスト数 | 内容 |
 |---------|-------:|------|
-| test_api.py | 30 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback) |
-| test_bus.py | 11 | Redis Consumer + embedding enqueue hook |
+| test_api.py | 39 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback + /health) |
+| test_bus.py | 15 | Redis Consumer + embedding enqueue hook + 読み取り成功の時刻 |
+| test_c2_db.py | 8 | c2_db CLI (env ファイルがないときの restore / delete の停止) |
 | test_db.py | 29 | SQLite 操作 + embeddings + semantic 検索 + dim 動的解決 |
 | test_embedder.py | 16 | Deriver queue + batch 処理 + JSON 抽出 |
 | test_embedder_client.py | 16 | Voyage API httpx ラッパー |
@@ -218,6 +245,7 @@ aibyss-coral-chronicle/
     run_prod.ps1             # 本番起動スクリプト
     run_dev.ps1              # 開発起動スクリプト
     reindex.py               # Embedding バックフィル CLI
+    c2_db.py / c2-db.ps1     # DB のバックアップ・リストア・削除 CLI
   data/
     .gitkeep                 # c2.db / c2-dev.db はここに生成 (.gitignore)
   logs/
@@ -226,7 +254,7 @@ aibyss-coral-chronicle/
     coral_chronicle/
       __init__.py
       db.py                  # SQLite 操作・append_event・search (LIKE/semantic)・embedding
-      api.py                 # FastAPI ルーター (events/timeline/retrieve/retrieve/recent)
+      api.py                 # FastAPI ルーター (events/timeline/retrieve/retrieve/recent/health)
       bus.py                 # Redis Streams Consumer + embedding enqueue hook
       main.py                # エントリポイント (lifespan: consumer + deriver 管理)
       embedder.py            # Embedding Deriver (asyncio.Queue + background task)
@@ -236,7 +264,7 @@ aibyss-coral-chronicle/
     conftest.py
     test_db.py / test_api.py / test_bus.py
     test_embedder.py / test_embedder_client.py
-    test_reindex.py / test_log_setup.py
+    test_reindex.py / test_log_setup.py / test_c2_db.py
 ```
 
 ---
