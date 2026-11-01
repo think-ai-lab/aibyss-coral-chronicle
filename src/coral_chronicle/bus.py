@@ -6,7 +6,7 @@ bus.py — Redis Streams Consumer
   - XREADGROUP でブロッキング読み取りし、Event Envelope を append_event() に渡す
   - inserted / duplicate のいずれでも処理完了とみなし XACK する
   - JSON decode 失敗・schema 不正は error ログ + XACK（poison pill 回避）
-  - XREADGROUP が成功した時刻を記録する（GET /health が consumer の鮮度を判定する材料）
+  - consumer が進んだ時刻（XREADGROUP の成功、1 件の処理の完了）を記録する（GET /health が鮮度を判定する材料）
   - append_event の連続失敗数を数える（GET /health が「記録できていない」を判定する材料）
 
 【Redis Streams メッセージ規約 (v0.1)】
@@ -53,20 +53,20 @@ def _consumer_name() -> str:
     return os.environ.get("REDIS_CONSUMER_NAME", default)
 
 
-# ─── 読み取りの鮮度（GET /health の材料） ──────────────────────────
+# ─── consumer の鮮度（GET /health の材料） ─────────────────────────
 
-# 最後の読み取り成功からこの秒数を超えたら、consumer は止まっているとみなす。
-# WHY: 健全な consumer は新着がなくても BLOCK の 2 秒ごとに応答を受け取る。10 秒の空白は
-#      一時的な揺れではなく、Redis 不通やグループの消失を指す。
-READ_STALE_AFTER_SEC = 10.0
+# consumer が最後に進んでからこの秒数を超えたら、consumer は止まっているとみなす。
+# WHY: 健全な consumer は新着がなくても BLOCK の 2 秒ごとに応答を受け取り、新着があれば 1 件ずつ処理が進む。
+#      10 秒の空白は一時的な揺れではなく、Redis 不通やグループの消失を指す。
+CONSUMER_STALE_AFTER_SEC = 10.0
 
 # WHY: テストが時計を差し替えて、sleep せずに「10 秒経った」状態を作れるようにする。
 #      壁時計は時刻合わせで飛ぶので monotonic を使う。
 _monotonic = time.monotonic
 
-# 最後に XREADGROUP が成功した時刻。まだ一度も成功していなければ None。
+# consumer が最後に進んだ時刻（XREADGROUP の成功か、1 件の処理の完了）。まだ一度も読めていなければ None。
 # consume_loop だけが書き、/health が読む。同じイベントループで動くのでロックは要らない。
-_last_read_at: float | None = None
+_last_progress_at: float | None = None
 
 
 def consumer_enabled() -> bool:
@@ -74,22 +74,28 @@ def consumer_enabled() -> bool:
     return bool(_redis_url())
 
 
-def _record_read_success() -> None:
-    """XREADGROUP が成功した時刻を記録する。"""
-    global _last_read_at
-    _last_read_at = _monotonic()
-
-
-def last_read_age_sec() -> float | None:
+def _record_consumer_progress() -> None:
     """
-    最後に XREADGROUP が成功してからの経過秒数を返す。
+    consumer が進んだ時刻を記録する。XREADGROUP の成功と、1 件の処理の完了で呼ぶ。
+
+    WHY: DB のロックで append_event が 1 件ごとに数秒待つと、1 回の読み取りで届いた分を処理するだけで 10 秒を超える。
+    読み取りの時刻だけを見ると Redis が止まっているように見え、原因が DB なのに Redis を確かめる案内になる。
+    Redis が落ちていれば読み取りも処理も進まないので、consumer_stale は今までどおり出る。
+    """
+    global _last_progress_at
+    _last_progress_at = _monotonic()
+
+
+def consumer_progress_age_sec() -> float | None:
+    """
+    consumer が最後に進んでからの経過秒数を返す。
 
     Returns:
-        経過秒数（小数第 3 位まで）。まだ一度も成功していなければ None。
+        経過秒数（小数第 3 位まで）。まだ一度も読めていなければ None。
     """
-    if _last_read_at is None:
+    if _last_progress_at is None:
         return None
-    return round(_monotonic() - _last_read_at, 3)
+    return round(_monotonic() - _last_progress_at, 3)
 
 
 # ─── append_event の連続失敗（GET /health の材料） ─────────────────
@@ -258,7 +264,7 @@ async def consume_loop() -> None:
     REDIS_URL が空文字の場合は Consumer を起動せずに即座に終了する
     （テスト環境 / Redis 未使用時の無害スキップ）。
 
-    XREADGROUP が成功するたびに時刻を記録する。失敗している間は時刻が進まないので、
+    XREADGROUP が成功するたびと、1 件の処理が終わるたびに時刻を記録する。読めない間は時刻が進まないので、
     タスクが生きたまま読めなくなった状態を GET /health が見つけられる。
     """
     redis_url = _redis_url()
@@ -301,7 +307,7 @@ async def consume_loop() -> None:
                 continue
 
             # 新着なしの空応答も「Redis と話せている」証拠なので成功に数える
-            _record_read_success()
+            _record_consumer_progress()
 
             if not response:
                 # block タイムアウト: 新着なし → ループ継続
@@ -310,6 +316,7 @@ async def consume_loop() -> None:
             for _stream_name, messages in response:
                 for msg_id, fields in messages:
                     await _process_message(client, stream, group, consumer, msg_id, fields)
+                    _record_consumer_progress()
 
     except asyncio.CancelledError:
         logger.info("Consumer ループ停止: stream=%s group=%s consumer=%s", stream, group, consumer)

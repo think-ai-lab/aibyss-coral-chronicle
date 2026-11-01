@@ -156,7 +156,7 @@ Response 200:
 
 ### GET /health (稼働確認)
 
-歴史書が記録を続けているかを返す。ポートが listen しているかだけでは判定にならない（consumer のタスクが落ちても API は応答を続ける）ので、consumer タスクの生死、最後に `XREADGROUP` が成功してからの経過秒数、`append_event` の連続失敗で判定する。新着なしの空応答（約 2 秒ごと）も成功に数えるので、発話がない間も `ok` のままになる。
+歴史書が記録を続けているかを返す。ポートが listen しているかだけでは判定にならない（consumer のタスクが落ちても API は応答を続ける）ので、consumer タスクの生死、consumer が最後に進んでからの経過秒数（`XREADGROUP` の成功か、1 件の処理の完了）、`append_event` の連続失敗で判定する。新着なしの空応答（約 2 秒ごと）も成功に数えるので、発話がない間も `ok` のままになる。
 
 どの状態でも、読むストリーム名を `stream` で返す。同じポートに別のモードの C2 が残っていても 200 だけでは見分けられないので、起動確認では `stream` が期待どおりかも比べる。接続元やパスは返さない。
 
@@ -167,16 +167,16 @@ curl.exe -i http://127.0.0.1:8100/health   # 開発プロファイルは 8101
 | 状態 | HTTP | 本文の例 |
 |------|------|------|
 | `REDIS_URL` が空（consumer を動かさない構成） | 200 | `{"status":"disabled","stream":"aibyss:events"}` |
-| タスクが生きていて、最後の読み取り成功から 10 秒以内で、`append_event` が失敗し続けていない | 200 | `{"status":"ok","stream":"aibyss:events","last_read_age_sec":0.842}` |
+| タスクが生きていて、consumer が最後に進んでから 10 秒以内で、`append_event` が失敗し続けていない | 200 | `{"status":"ok","stream":"aibyss:events","last_read_age_sec":0.842}` |
 | タスクが終了している、または起動していない | 503 | `{"status":"degraded","stream":"aibyss:events","reason":"consumer_stopped","last_read_age_sec":12.31}` |
-| タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない | 503 | `{"status":"degraded","stream":"aibyss:events","reason":"consumer_stale","last_read_age_sec":null}` |
+| タスクは生きているが、consumer が 10 秒より長く進んでいない、またはまだ一度も読めていない | 503 | `{"status":"degraded","stream":"aibyss:events","reason":"consumer_stale","last_read_age_sec":null}` |
 | 読めているが、`append_event` が 3 回続けて失敗した | 503 | `{"status":"degraded","stream":"aibyss:events","reason":"append_failing","last_read_age_sec":0.842}` |
 
-`last_read_age_sec` は小数の秒数で、まだ一度も読めていなければ `null`。`reason` が複数当てはまるときは `consumer_stopped` > `consumer_stale` > `append_failing` の順で返す（consumer が止まっていれば、書き込みを直しても記録は再開しないので）。
+`last_read_age_sec` は consumer が最後に進んでからの小数の秒数で、まだ一度も読めていなければ `null`（1 件の処理の完了でも進むが、キーの名前は `aibyss status` などが読む約束なので変えていない）。`reason` が複数当てはまるときは `consumer_stopped` > `consumer_stale` > `append_failing` の順で返す（consumer が止まっていれば、書き込みを直しても記録は再開しないので）。
 
 **503 のとき**:
 
-- **`consumer_stale`**: タスクは動いているが読めていない。Redis が動いているかを確かめる（`aibyss-workspace` で `docker compose ps redis`）。Redis が戻れば再起動なしで 200 に戻るが、Redis のデータごと消えて Consumer Group がなくなったときは C2 の再起動が要る。
+- **`consumer_stale`**: タスクは動いているが読めていない。Redis が動いているかを確かめる（`aibyss-workspace` で `docker compose ps redis`）。Redis が戻れば再起動なしで 200 に戻るが、Redis のデータごと消えて Consumer Group がなくなったときは C2 の再起動が要る。読み取りだけでなく 1 件の処理の完了でも鮮度は進むので、DB のロックで処理が長引いても、1 件が 10 秒を超えない限りここには入らない。
 - **`consumer_stopped`**: タスクが終了していて、自動では戻らない。C2 のログで原因を確かめ、Redis を起動してから C2 を再起動する。Redis がない状態で C2 を起動したときもここに入る。
 - **`append_failing`**: 読めているのに正史へ書けていない。C2 のログの `append_event 失敗` で原因（DB が読み取り専用、ディスク不足、別プロセスのロックなど）を確かめて取り除く。**次の `append_event` が返るまで 503 のまま残る**ので、原因を取り除いても新着が来なければ戻らない。スキーマ不正のイベントは 1 件の問題なので数えない。失敗した分は ack 済みで自動では読み直されない（Redis のストリームには残っている）。
 

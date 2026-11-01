@@ -406,7 +406,7 @@ async def test_process_message_enqueue_failure_does_not_stop_xack(
 
 
 # ═══════════════════════════════════════════════════════════════════
-# consume_loop: 読み取り成功の時刻 (GET /health の材料)
+# consume_loop: consumer が進んだ時刻 (GET /health の材料)
 # ═══════════════════════════════════════════════════════════════════
 
 
@@ -441,12 +441,34 @@ async def test_consume_loop_records_read_time_on_success(monkeypatch, response):
     from coral_chronicle import bus
 
     monkeypatch.setattr(bus, "_monotonic", lambda: 1000.0)
-    monkeypatch.setattr(bus, "_last_read_at", None)
+    monkeypatch.setattr(bus, "_last_progress_at", None)
 
     with patch.object(bus, "_process_message", new=AsyncMock()):
         await _run_consume_loop(monkeypatch, [response, asyncio.CancelledError()])
 
-    assert bus._last_read_at == 1000.0
+    assert bus._last_progress_at == 1000.0
+
+
+async def test_consume_loop_records_time_after_each_processed_message(monkeypatch):
+    """1 回の読み取りで届いた分は、1 件の処理が終わるたびに時刻を進める（長引く処理を止まったと誤解しない）。"""
+    from coral_chronicle import bus
+
+    now = 1000.0
+    monkeypatch.setattr(bus, "_monotonic", lambda: now)
+    monkeypatch.setattr(bus, "_last_progress_at", None)
+    ages_at_start: list[float | None] = []
+
+    async def slow_process(*_args) -> None:
+        nonlocal now
+        ages_at_start.append(bus.consumer_progress_age_sec())
+        now += 8.0
+
+    messages = [(f"{index}-0".encode(), {b"event": b"{}"}) for index in range(3)]
+    with patch.object(bus, "_process_message", new=slow_process):
+        await _run_consume_loop(monkeypatch, [[(b"aibyss:events", messages)], asyncio.CancelledError()])
+
+    assert ages_at_start == [0.0, 0.0, 0.0]
+    assert bus._last_progress_at == 1024.0
 
 
 async def test_consume_loop_keeps_read_time_on_redis_error(monkeypatch):
@@ -456,7 +478,7 @@ async def test_consume_loop_keeps_read_time_on_redis_error(monkeypatch):
     # 呼ばれるたびに進む時計。失敗でも記録してしまうと 1001.0 になる
     ticks = itertools.count(1000.0)
     monkeypatch.setattr(bus, "_monotonic", lambda: next(ticks))
-    monkeypatch.setattr(bus, "_last_read_at", None)
+    monkeypatch.setattr(bus, "_last_progress_at", None)
 
     # リトライ待ちの 1 秒を実際には待たない
     with patch.object(bus.asyncio, "sleep", new=AsyncMock()):
@@ -465,7 +487,7 @@ async def test_consume_loop_keeps_read_time_on_redis_error(monkeypatch):
             [[], bus.aioredis.RedisError("connection lost"), asyncio.CancelledError()],
         )
 
-    assert bus._last_read_at == 1000.0
+    assert bus._last_progress_at == 1000.0
 
 
 # ═══════════════════════════════════════════════════════════════════

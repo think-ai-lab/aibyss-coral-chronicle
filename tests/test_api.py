@@ -727,14 +727,14 @@ def health_state(monkeypatch):
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
     monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
     monkeypatch.setattr(bus, "_monotonic", lambda: _HEALTH_NOW)
-    monkeypatch.setattr(bus, "_last_read_at", None)
+    monkeypatch.setattr(bus, "_last_progress_at", None)
     monkeypatch.setattr(bus, "_append_failures", 0)
 
     def place(task: asyncio.Task, last_read_age: float | None) -> None:
         """task を consumer として置き、last_read_age 秒前に読めたことにする（None は未読）。"""
         monkeypatch.setattr(app.state, "consumer_task", task, raising=False)
         if last_read_age is not None:
-            monkeypatch.setattr(bus, "_last_read_at", _HEALTH_NOW - last_read_age)
+            monkeypatch.setattr(bus, "_last_progress_at", _HEALTH_NOW - last_read_age)
 
     return place
 
@@ -987,6 +987,47 @@ async def test_health_follows_append_failures_through_process_message(
     assert resp_recovered.json()["status"] == "ok"
 
 
+async def test_health_does_not_say_stale_while_a_batch_of_failing_appends_is_processed(
+    client, health_state, alive_consumer_task, monkeypatch, base_event
+):
+    """1 回の読み取りで届いた分の処理が DB のロックで長引いても、consumer_stale とは言わず append_failing を返す。
+
+    WHY: 失敗する append は 1 件に数秒かかる。読み取りの時刻だけを見ると 2 件目で 10 秒を超えて consumer_stale になり、
+    案内に従って Redis を確かめることになるが、原因は DB。本物の consume_loop を時計の差し替えで流して確かめる。
+    """
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=None)
+    now = _HEALTH_NOW
+    monkeypatch.setattr(bus, "_monotonic", lambda: now)
+
+    async def slow_failing_append(_event: dict) -> None:
+        nonlocal now
+        now += 8.0
+        raise OSError("database is locked")
+
+    reasons: list[str] = []
+
+    async def read_health_on_xack(*_args) -> None:
+        """1 件の処理が終わる直前（失敗を数えた後）の /health を控える。"""
+        body = (await client.get("/health")).json()
+        reasons.append(body.get("reason", body["status"]))
+
+    fields = {b"event": json.dumps(base_event).encode("utf-8")}
+    messages = [(f"{index}-0".encode(), fields) for index in range(5)]
+    fake_client = AsyncMock()
+    fake_client.xreadgroup = AsyncMock(
+        side_effect=[[(_HEALTH_STREAM.encode(), messages)], asyncio.CancelledError()]
+    )
+    fake_client.xack = read_health_on_xack
+    monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
+
+    with patch.object(bus, "append_event", new=slow_failing_append):
+        await bus.consume_loop()
+
+    assert reasons == ["ok", "ok", "append_failing", "append_failing", "append_failing"]
+
+
 @pytest.fixture
 def readable_schema(tmp_path, monkeypatch):
     """lifespan の確認を通る小さなスキーマを置く。
@@ -1030,7 +1071,7 @@ async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch,
     monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
     monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
     monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
-    monkeypatch.setattr(bus, "_last_read_at", None)
+    monkeypatch.setattr(bus, "_last_progress_at", None)
     # lifespan が置くタスクを、テストの後で消してもらうための登録
     monkeypatch.setattr(app.state, "consumer_task", None, raising=False)
     # setup_logging はルートロガーを書き換えるので、他のテストへ持ち越さない

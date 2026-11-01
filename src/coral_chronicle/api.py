@@ -24,11 +24,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from .bus import (
-    READ_STALE_AFTER_SEC,
+    CONSUMER_STALE_AFTER_SEC,
     _stream_key,
     append_failing,
     consumer_enabled,
-    last_read_age_sec,
+    consumer_progress_age_sec,
 )
 from .db import (
     VecExtensionNotAvailable,
@@ -387,11 +387,14 @@ async def get_retrieve_recent(
 # ─── GET /health ─────────────────────────────────────────────────
 #
 # listen しているかだけでは判定にならない。consumer のタスクが例外で終わっても API は
-# 応答を続けるので、「歴史書が記録を続けているか」はタスクの生死と読み取りの鮮度で見る。
+# 応答を続けるので、「歴史書が記録を続けているか」はタスクの生死と consumer の鮮度で見る。
 # 読めていても正史へ書けていなければ記録は止まっているので、append_event の連続失敗も見る。
 #
 # どの状態でもストリーム名を返す。WHY: 別のモードで動いている C2 を 200 だけでは見分けられない
 # ので、確認する側が「期待したストリームを読んでいるか」まで比べられるようにする。
+#
+# last_read_age_sec は consumer が最後に進んでからの秒数（読み取りの成功か、1 件の処理の完了）。
+# キーの名前は aibyss status や起動確認が読む約束なので変えない。
 
 @router.get("/health")
 async def get_health(request: Request) -> JSONResponse:
@@ -402,14 +405,14 @@ async def get_health(request: Request) -> JSONResponse:
       200 {"status": "disabled", "stream": "aibyss:events"}
           REDIS_URL が空で、consumer を動かさない構成
       200 {"status": "ok", "stream": "aibyss:events", "last_read_age_sec": 0.8}
-          タスクが生きていて、最後の XREADGROUP 成功（空応答を含む）から 10 秒以内で、
-          append_event が失敗し続けていない
+          タスクが生きていて、consumer が最後に進んでから（XREADGROUP の成功か 1 件の処理の完了。空応答を含む）
+          10 秒以内で、append_event が失敗し続けていない
       503 {"status": "degraded", "stream": "aibyss:events", "reason": "consumer_stopped",
            "last_read_age_sec": 12.3 | null}
           タスクが終了している、または起動していない
       503 {"status": "degraded", "stream": "aibyss:events", "reason": "consumer_stale",
            "last_read_age_sec": 15.1 | null}
-          タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない
+          タスクは生きているが、consumer が 10 秒より長く進んでいない、またはまだ一度も読めていない
           （Redis 不通やグループの消失など。起動直後の最初の読み取りが返るまでもここに入る）
       503 {"status": "degraded", "stream": "aibyss:events", "reason": "append_failing",
            "last_read_age_sec": 0.8}
@@ -425,11 +428,11 @@ async def get_health(request: Request) -> JSONResponse:
 
     # lifespan が置くタスク。lifespan を通らない起動では属性自体がない
     consumer_task = getattr(request.app.state, "consumer_task", None)
-    age = last_read_age_sec()
+    age = consumer_progress_age_sec()
 
     if consumer_task is None or consumer_task.done():
         reason = "consumer_stopped"
-    elif age is None or age > READ_STALE_AFTER_SEC:
+    elif age is None or age > CONSUMER_STALE_AFTER_SEC:
         reason = "consumer_stale"
     elif append_failing():
         reason = "append_failing"
