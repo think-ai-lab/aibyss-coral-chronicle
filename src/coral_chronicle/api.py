@@ -23,7 +23,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from .bus import READ_STALE_AFTER_SEC, _stream_key, consumer_enabled, last_read_age_sec
+from .bus import (
+    READ_STALE_AFTER_SEC,
+    _stream_key,
+    append_failing,
+    consumer_enabled,
+    last_read_age_sec,
+)
 from .db import (
     VecExtensionNotAvailable,
     append_event,
@@ -382,6 +388,7 @@ async def get_retrieve_recent(
 #
 # listen しているかだけでは判定にならない。consumer のタスクが例外で終わっても API は
 # 応答を続けるので、「歴史書が記録を続けているか」はタスクの生死と読み取りの鮮度で見る。
+# 読めていても正史へ書けていなければ記録は止まっているので、append_event の連続失敗も見る。
 #
 # どの状態でもストリーム名を返す。WHY: 別のモードで動いている C2 を 200 だけでは見分けられない
 # ので、確認する側が「期待したストリームを読んでいるか」まで比べられるようにする。
@@ -395,7 +402,8 @@ async def get_health(request: Request) -> JSONResponse:
       200 {"status": "disabled", "stream": "aibyss:events"}
           REDIS_URL が空で、consumer を動かさない構成
       200 {"status": "ok", "stream": "aibyss:events", "last_read_age_sec": 0.8}
-          タスクが生きていて、最後の XREADGROUP 成功（空応答を含む）から 10 秒以内
+          タスクが生きていて、最後の XREADGROUP 成功（空応答を含む）から 10 秒以内で、
+          append_event が失敗し続けていない
       503 {"status": "degraded", "stream": "aibyss:events", "reason": "consumer_stopped",
            "last_read_age_sec": 12.3 | null}
           タスクが終了している、または起動していない
@@ -403,6 +411,12 @@ async def get_health(request: Request) -> JSONResponse:
            "last_read_age_sec": 15.1 | null}
           タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない
           （Redis 不通やグループの消失など。起動直後の最初の読み取りが返るまでもここに入る）
+      503 {"status": "degraded", "stream": "aibyss:events", "reason": "append_failing",
+           "last_read_age_sec": 0.8}
+          読めているが、append_event が失敗し続けている（DB に書けないなど）。
+          次の append_event が返るまで残る
+
+    reason が複数当てはまるときは consumer_stopped > consumer_stale > append_failing の順で返す。
     """
     stream = _stream_key()
 
@@ -417,6 +431,8 @@ async def get_health(request: Request) -> JSONResponse:
         reason = "consumer_stopped"
     elif age is None or age > READ_STALE_AFTER_SEC:
         reason = "consumer_stale"
+    elif append_failing():
+        reason = "append_failing"
     else:
         return JSONResponse(
             status_code=200,

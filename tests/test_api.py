@@ -5,8 +5,9 @@ tests/test_api.py — HTTP エンドポイントの結合テスト
 import asyncio
 import contextlib
 import copy
+import json
 import uuid
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -722,6 +723,7 @@ def health_state(monkeypatch):
     monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
     monkeypatch.setattr(bus, "_monotonic", lambda: _HEALTH_NOW)
     monkeypatch.setattr(bus, "_last_read_at", None)
+    monkeypatch.setattr(bus, "_append_failures", 0)
 
     def place(task: asyncio.Task, last_read_age: float | None) -> None:
         """task を consumer として置き、last_read_age 秒前に読めたことにする（None は未読）。"""
@@ -865,6 +867,119 @@ async def test_health_503_when_task_never_started(client, health_state):
         "reason": "consumer_stopped",
         "last_read_age_sec": None,
     }
+
+
+async def test_health_503_when_append_keeps_failing(
+    client, health_state, alive_consumer_task, monkeypatch
+):
+    """読み取りが新しくても、append_event が失敗し続けていれば 503 append_failing。"""
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "stream": _HEALTH_STREAM,
+        "reason": "append_failing",
+        "last_read_age_sec": 1.0,
+    }
+
+
+async def test_health_ok_below_append_failing_threshold(
+    client, health_state, alive_consumer_task, monkeypatch
+):
+    """失敗がしきい値に届くまでは、一時的な揺れとみなして 200 のまま。"""
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER - 1)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("finished", "last_read_age", "reason"),
+    [
+        pytest.param(True, 1.0, "consumer_stopped", id="stopped_over_append_failing"),
+        pytest.param(True, 10.5, "consumer_stopped", id="stopped_over_stale"),
+        pytest.param(False, 10.5, "consumer_stale", id="stale_over_append_failing"),
+        pytest.param(False, None, "consumer_stale", id="never_read_over_append_failing"),
+    ],
+)
+async def test_health_reason_prefers_consumer_state_over_append_failing(
+    client, health_state, alive_consumer_task, monkeypatch, finished, last_read_age, reason
+):
+    """順序は consumer_stopped > consumer_stale > append_failing。
+
+    WHY: consumer が止まっているなら、書き込みの失敗を直しても記録は再開しない。
+    先に直すべき原因を reason で返す。
+    """
+    from coral_chronicle import bus
+
+    task = await _finished_task(None) if finished else alive_consumer_task
+    health_state(task, last_read_age=last_read_age)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json()["reason"] == reason
+
+
+async def test_health_follows_append_failures_through_process_message(
+    client, health_state, alive_consumer_task, base_event
+):
+    """本物の _process_message が数えた失敗で 503 になり、次の append が返るまで残る。
+
+    カウンタの置き場と /health のつなぎ込みが切れると、値を直接置く上のテストは緑のままになる。
+    """
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+
+    async def process_one(append: AsyncMock) -> None:
+        """append_event を append に差し替えて 1 件処理する。"""
+        with patch.object(bus, "append_event", new=append):
+            await bus._process_message(
+                client=AsyncMock(),
+                stream=_HEALTH_STREAM,
+                group="cg-c2",
+                consumer="test-consumer",
+                msg_id=b"1-0",
+                fields={b"event": json.dumps(base_event).encode("utf-8")},
+            )
+
+    for _ in range(3):
+        await process_one(AsyncMock(side_effect=OSError("disk full")))
+
+    resp_failing = await client.get("/health")
+    # 新着がないあいだは、失敗の原因が消えていても戻らない
+    resp_no_new_event = await client.get("/health")
+
+    await process_one(
+        AsyncMock(
+            return_value={
+                "inserted": True,
+                "event_id": base_event["event_id"],
+                "stream_id": base_event["stream_id"],
+                "stream_idx": 0,
+            }
+        )
+    )
+    resp_recovered = await client.get("/health")
+
+    assert resp_failing.status_code == 503
+    assert resp_failing.json()["reason"] == "append_failing"
+    assert resp_no_new_event.status_code == 503
+    assert resp_recovered.status_code == 200
+    assert resp_recovered.json()["status"] == "ok"
 
 
 async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch):

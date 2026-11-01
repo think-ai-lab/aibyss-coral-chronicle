@@ -466,3 +466,145 @@ async def test_consume_loop_keeps_read_time_on_redis_error(monkeypatch):
         )
 
     assert bus._last_read_at == 1000.0
+
+
+# ═══════════════════════════════════════════════════════════════════
+# append_event の連続失敗 (GET /health の材料)
+# ═══════════════════════════════════════════════════════════════════
+
+
+@pytest.fixture
+def no_append_failures(monkeypatch):
+    """連続失敗数を 0 から始め、テストの後で元へ戻す（モジュール変数なので他のテストへ漏らさない）。"""
+    from coral_chronicle import bus
+
+    monkeypatch.setattr(bus, "_append_failures", 0)
+
+
+async def _process_with_append(client, event: dict, outcome) -> None:
+    """append_event が outcome を返す（例外なら raise する）状態で、1 件を処理する。"""
+    from coral_chronicle import bus
+
+    if isinstance(outcome, Exception):
+        append = AsyncMock(side_effect=outcome)
+    else:
+        append = AsyncMock(return_value=outcome)
+    with patch.object(bus, "append_event", new=append):
+        await bus._process_message(
+            client=client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"40-0",
+            fields=_make_fields(event),
+        )
+
+
+def _append_returned(event: dict, *, inserted: bool) -> dict:
+    """append_event が返す結果を作る。inserted=False は重複のとき。"""
+    return {
+        "inserted": inserted,
+        "event_id": event["event_id"],
+        "stream_id": event["stream_id"],
+        "stream_idx": 0 if inserted else None,
+    }
+
+
+async def test_append_failing_turns_true_at_third_consecutive_failure(
+    fake_redis_client, valid_event, no_append_failures
+):
+    """書き込みの失敗が 3 回続くと真になる。2 回までは一時的な揺れとみなして偽のまま。"""
+    from coral_chronicle import bus
+
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    assert bus.append_failing() is False
+
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    assert bus.append_failing() is True
+
+
+@pytest.mark.parametrize(
+    "inserted",
+    [pytest.param(True, id="inserted"), pytest.param(False, id="duplicate")],
+)
+async def test_append_failing_clears_when_append_returns(
+    fake_redis_client, valid_event, no_append_failures, inserted
+):
+    """append_event が返れば、新規でも重複でも偽へ戻る。その後は 3 回続くまで真にならない。"""
+    from coral_chronicle import bus
+
+    for _ in range(bus.APPEND_FAILING_AFTER):
+        await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    assert bus.append_failing() is True
+
+    await _process_with_append(
+        fake_redis_client, valid_event, _append_returned(valid_event, inserted=inserted)
+    )
+    assert bus.append_failing() is False
+
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    assert bus.append_failing() is False
+
+
+async def test_append_failing_ignores_schema_invalid_events(
+    fake_redis_client, valid_event, no_append_failures
+):
+    """スキーマ不正はイベント 1 件の問題で C2 の故障ではないので、何件続いても数えない。"""
+    import jsonschema
+
+    from coral_chronicle import bus
+
+    for _ in range(bus.APPEND_FAILING_AFTER + 2):
+        await _process_with_append(
+            fake_redis_client, valid_event, jsonschema.ValidationError("invalid")
+        )
+
+    assert bus.append_failing() is False
+
+
+async def test_schema_invalid_event_does_not_break_the_failure_run(
+    fake_redis_client, valid_event, no_append_failures
+):
+    """スキーマ不正は書き込みの成否を語らないので、連続失敗も途切れさせない。"""
+    import jsonschema
+
+    from coral_chronicle import bus
+
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    await _process_with_append(
+        fake_redis_client, valid_event, jsonschema.ValidationError("invalid")
+    )
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+
+    assert bus.append_failing() is True
+
+
+async def test_append_failing_ignores_undecodable_messages(
+    fake_redis_client, valid_event, no_append_failures
+):
+    """壊れた JSON と event フィールドなしは append まで届かないので、数えない。"""
+    from coral_chronicle import bus
+
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+
+    for fields in ({b"event": b"not-valid-json{{{"}, {b"other_field": b"some_value"}):
+        await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"41-0",
+            fields=fields,
+        )
+
+    assert bus.append_failing() is False
+
+
+async def test_failed_append_is_still_acked(fake_redis_client, valid_event, no_append_failures):
+    """失敗を数えるようになっても、失敗した分は今までどおり ack される。"""
+    await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"40-0")

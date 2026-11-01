@@ -7,6 +7,7 @@ bus.py — Redis Streams Consumer
   - inserted / duplicate のいずれでも処理完了とみなし XACK する
   - JSON decode 失敗・schema 不正は error ログ + XACK（poison pill 回避）
   - XREADGROUP が成功した時刻を記録する（GET /health が consumer の鮮度を判定する材料）
+  - append_event の連続失敗数を数える（GET /health が「記録できていない」を判定する材料）
 
 【Redis Streams メッセージ規約 (v0.1)】
   XADD <stream_key> * event '<Event Envelope JSON 文字列>'
@@ -91,6 +92,39 @@ def last_read_age_sec() -> float | None:
     return round(_monotonic() - _last_read_at, 3)
 
 
+# ─── append_event の連続失敗（GET /health の材料） ─────────────────
+
+# append_event がこの回数続けて失敗したら、記録できていないとみなす。
+# WHY: 読み取りが続いていても記録できていなければ「記録している」と言ってはいけない。
+#      1 回の失敗（一時的なロックなど）で赤くすると揺れるので、続いたときだけ赤くする。
+APPEND_FAILING_AFTER = 3
+
+# 連続失敗数。_process_message だけが書き、/health が読む。同じイベントループで動くのでロックは要らない。
+_append_failures = 0
+
+
+def _record_append_returned() -> None:
+    """append_event が返ったことを記録する（重複も含む）。連続失敗はここで途切れる。"""
+    global _append_failures
+    _append_failures = 0
+
+
+def _record_append_failure() -> None:
+    """append_event がスキーマ不正以外の例外で失敗したことを記録する。"""
+    global _append_failures
+    _append_failures += 1
+
+
+def append_failing() -> bool:
+    """
+    append_event が失敗し続けているかを返す。
+
+    次に append_event が返るまで True のまま。新着が来なければ、原因が消えていても False に戻らない
+    （実際に書けることを確かめるまでは「記録している」と言わないため）。
+    """
+    return _append_failures >= APPEND_FAILING_AFTER
+
+
 # ─── Consumer Group 作成 ───────────────────────────────────────────
 
 async def _ensure_consumer_group(client: aioredis.Redis) -> None:
@@ -126,8 +160,8 @@ async def _process_message(
 
     異常系の方針:
       - JSON decode 失敗  → error log + XACK（poison pill 回避）
-      - schema 不正        → error log + XACK（poison pill 回避）
-      - append_event 失敗  → error log + XACK（同上）
+      - schema 不正        → error log + XACK（poison pill 回避）。連続失敗には数えない
+      - append_event 失敗  → error log + XACK（同上）+ 連続失敗に数える
       TODO: 将来は dead-letter ストリームへ退避してから XACK する。
     """
     raw_value = fields.get(b"event")
@@ -156,6 +190,8 @@ async def _process_message(
     try:
         result = await append_event(event)
     except jsonschema.ValidationError as exc:
+        # WHY: 1 件の不正なイベントは C2 の故障ではないので数えない。書き込みまで届いていないので、
+        #      書けるかどうかも分からない。連続失敗を途切れさせることもしない。
         logger.error(
             "schema 不正（破棄）: msg_id=%s event_id=%s error=%s",
             msg_id,
@@ -165,6 +201,7 @@ async def _process_message(
         await client.xack(stream, group, msg_id)
         return
     except Exception as exc:
+        _record_append_failure()
         logger.error(
             "append_event 失敗（破棄）: msg_id=%s event_id=%s error=%s",
             msg_id,
@@ -173,6 +210,8 @@ async def _process_message(
         )
         await client.xack(stream, group, msg_id)
         return
+
+    _record_append_returned()
 
     if result["inserted"]:
         logger.info(
