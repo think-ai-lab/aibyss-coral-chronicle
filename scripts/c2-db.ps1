@@ -107,6 +107,10 @@
         - .env.dev の C2_DB_PATH が空か無い（空ファイル、キーなし、コメントアウト、1 行目の BOM）
         - 読み込んだ後の宛先がその値と違う（PYTHON_DOTENV_DISABLED など）
         - .env の値か既定の ./data/c2.db と同じパスを指す（.env の写しなど）
+      prod モードは backup も含めて、宛先とポートが .env のとおり（行がなければ既定の
+      ./data/c2.db と 8100）でなければ exit 1 で止まり、何も触らない。run_dev.ps1 を流した
+      シェルには C2_DB_PATH と C2_API_PORT が残り、.env より勝つため。案内のとおり
+      Remove-Item Env:C2_DB_PATH, Env:C2_API_PORT で外してから流し直す。
 
     【バックアップ方式】
       Python sqlite3.backup() API による一貫スナップショット。WAL モード移行時
@@ -186,7 +190,7 @@ function Show-C2DbHelp {
     Write-Host ""
     Write-Host "モード:" -ForegroundColor Yellow
     Write-Host "  dev    : 開発 DB（data/c2-dev.db、port 8101）— .env + .env.dev を読む"
-    Write-Host "  prod   : 本番 DB（data/c2.db、port 8100）— .env のみ"
+    Write-Host "  prod   : 本番 DB（data/c2.db、port 8100）— .env のみ（シェルに残った値が別の宛先を指していれば止まる）"
     Write-Host ""
     Write-Host "例:" -ForegroundColor Yellow
     Write-Host "  .\scripts\c2-db.ps1 backup                          " -NoNewline; Write-Host "# dev DB を data/backups/ に" -ForegroundColor Gray

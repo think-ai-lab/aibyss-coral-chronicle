@@ -235,19 +235,20 @@ Python を直接流すときは、`--env` をサブコマンドの前に書く�
 uv run python -m scripts.c2_db --env .env.dev delete --yes
 ```
 
-### restore / delete が止まるとき
+### backup / restore / delete が止まるとき
 
-dev のつもりの操作で本番を書き換えないよう、次のどれかなら DB に触らず exit 1 で止まる。エラーには実際の宛先が出る。
+dev のつもりの操作で本番を書き換えず、本番のつもりの操作で別の DB を触らないよう、次のどれかなら DB に触らず exit 1 で止まる。エラーには実際の宛先が出る。
 
-| 止まる条件 | よくある原因 |
-|------|------|
-| `--env` のファイルがない | `.env.dev` をまだ作っていない（`cp .env.dev.example .env.dev`） |
-| `--env` が `.env` 以外で、そのファイルの `C2_DB_PATH` が空か無い | 空のファイル、キーなし、コメントアウト、1 行目が `C2_DB_PATH` の BOM 付きファイル |
-| `--env` が `.env` 以外で、読み込んだ後の宛先がその値と違う | `PYTHON_DOTENV_DISABLED` が立っている |
-| `--env` が `.env` 以外で、その値が `.env` の値か既定の `./data/c2.db` と同じパスを指す | `.env` の写し（相対と絶対、Windows の大文字小文字の違いは同じパスとして比べる） |
-| C2 が動いている（ポートが listen している） | 先に `aibyss-workspace/scripts/aibyss.ps1 stop` で止める |
+| 止まる操作 | 止まる条件 | よくある原因 |
+|------|------|------|
+| restore / delete | `--env` のファイルがない | `.env.dev` をまだ作っていない（`cp .env.dev.example .env.dev`） |
+| restore / delete | `--env` が `.env` 以外で、そのファイルの `C2_DB_PATH` が空か無い | 空のファイル、キーなし、コメントアウト、1 行目が `C2_DB_PATH` の BOM 付きファイル |
+| restore / delete | `--env` が `.env` 以外で、読み込んだ後の宛先がその値と違う | `PYTHON_DOTENV_DISABLED` が立っている |
+| restore / delete | `--env` が `.env` 以外で、その値が `.env` の値か既定の `./data/c2.db` と同じパスを指す | `.env` の写し（相対と絶対、Windows の大文字小文字の違いは同じパスとして比べる） |
+| 全部 | `--env` が `.env` で、宛先かポートが `.env` のとおり（行がなければ `./data/c2.db` と 8100）でない | `run_dev.ps1` を流した同じシェルに `C2_DB_PATH` と `C2_API_PORT` が残っている。シェルの値は `.env` に勝つので、`Remove-Item Env:C2_DB_PATH, Env:C2_API_PORT` で外して流し直す |
+| restore / delete | C2 が動いている（ポートが listen している） | 先に `aibyss-workspace/scripts/aibyss.ps1 stop` で止める |
 
-本番を触るときは `--env .env`（`c2-db.ps1` なら `prod`）を指定する。このときは `C2_DB_PATH` の確認はしない。`backup` は読むだけなので止めない（env ファイルがなくても警告のみ）。
+本番を触るときは `--env .env`（`c2-db.ps1` なら `prod`）を指定する。別の DB を触るときは、シェルに `C2_DB_PATH` を立てるのではなく、`--env` に別のファイルを渡す。`backup` は env ファイルがなくても警告のみで進む（読むだけなので）。
 
 ---
 

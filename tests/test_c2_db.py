@@ -71,6 +71,7 @@ def repo(tmp_path, monkeypatch) -> Iterator[Path]:
     # C2 が動いているかの確認はソケットに触るので、止まっている扱いに固定する
     monkeypatch.setattr(c2_db, "_is_port_listening", lambda *_args, **_kwargs: False)
     monkeypatch.delenv("C2_DB_PATH")
+    monkeypatch.delenv("C2_API_PORT", raising=False)
     # 読むのは一時ディレクトリの env だけなので、読み込みの無効化を外して実際と同じ経路を通す
     monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
 
@@ -93,19 +94,24 @@ OPERATIONS = [
     pytest.param("hard_delete", id="delete_hard"),
 ]
 
+# 読むだけの backup も含めた全サブコマンド。--env .env の宛先の確認はこれを全部通す
+ALL_OPERATIONS = [pytest.param("backup", id="backup"), *OPERATIONS]
+
 # 操作が通ったとき、宛先の DB の raw_events に残る event_id
 ROWS_AFTER_OPERATION = {"restore": ["backup"], "archive": [], "hard_delete": []}
 
 
 def _run_operation(repo: Path, env_arg: str, operation: str) -> int:
-    """--env env_arg で書き換え操作を流し、終了コードを返す。
+    """--env env_arg で操作を流し、終了コードを返す。
 
     Args:
         repo: 見立てたリポルート。
         env_arg: --env に渡す値。
-        operation: "restore" / "archive"（delete の既定） / "hard_delete"（delete --hard-delete）。
+        operation: "backup" / "restore" / "archive"（delete の既定） / "hard_delete"（delete --hard-delete）。
     """
-    if operation == "restore":
+    if operation == "backup":
+        command = ["backup"]
+    elif operation == "restore":
         backup = repo / "backup.db"
         _make_db(backup, "backup")
         command = ["restore", "--from", str(backup), "--yes"]
@@ -400,6 +406,165 @@ def test_case_difference_is_noticed_before_production_db_exists(repo):
     assert not prod_db.exists()
 
 
+# ─── --env .env で、シェルに残った値が別の宛先を指しているとき ──────────
+
+
+@pytest.mark.parametrize("operation", ALL_OPERATIONS)
+def test_base_env_stops_when_values_left_in_the_shell_point_elsewhere(repo, monkeypatch, capsys, operation):
+    """run_dev の後の同じシェルで本番を指定しても、残った値の DB を触らず止まる。
+
+    WHY: .env は override=False で読むので残った値が勝つ。止めないと、本番の控えのつもりの backup が dev の写しになり、
+    restore は本番を戻さず dev を上書きして、どちらも exit 0 で OK と言う。
+    """
+    prod_db = repo / "data" / "c2.db"
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    prod_before = prod_db.read_bytes()
+    dev_before = dev_db.read_bytes()
+    monkeypatch.setenv("C2_DB_PATH", "./data/c2-dev.db")
+    monkeypatch.setenv("C2_API_PORT", "8101")
+
+    rc = _run_operation(repo, ".env", operation)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == prod_before
+    assert dev_db.read_bytes() == dev_before
+    assert not (repo / "data" / "backups").exists()
+    err = capsys.readouterr().err
+    assert str(dev_db) in err, "実際の宛先を出す"
+    assert "Remove-Item Env:C2_DB_PATH, Env:C2_API_PORT" in err, "シェルの変数を外す案内を出す"
+
+
+@pytest.mark.parametrize("spelling", [".env", "./.env", "{repo}/.env"], ids=["plain", "dot", "absolute"])
+def test_base_env_is_checked_however_it_is_spelled(repo, monkeypatch, spelling):
+    """--env の書き方が違っても .env は .env。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    dev_before = dev_db.read_bytes()
+    monkeypatch.setenv("C2_DB_PATH", str(dev_db))
+
+    rc = c2_db.main(["--env", spelling.format(repo=repo.as_posix()), "backup"])
+
+    assert rc == 1
+    assert dev_db.read_bytes() == dev_before
+    assert not (repo / "data" / "backups").exists()
+
+
+def test_default_env_is_checked_too(repo, monkeypatch):
+    """--env を省いたときも .env なので確かめる。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    monkeypatch.setenv("C2_DB_PATH", str(dev_db))
+
+    rc = c2_db.main(["backup"])
+
+    assert rc == 1
+    assert not (repo / "data" / "backups").exists()
+
+
+@pytest.mark.parametrize(
+    "base_env",
+    [
+        pytest.param("C2_TEST_OTHER_KEY=1\n", id="no_key"),
+        pytest.param("C2_DB_PATH=\n", id="empty_value"),
+        pytest.param(None, id="no_file"),
+    ],
+)
+def test_base_env_without_a_value_expects_the_default_db(repo, monkeypatch, base_env):
+    """.env に値がなければ期待する宛先は既定の ./data/c2.db。残った値を行がないことで見逃さない。"""
+    if base_env is None:
+        (repo / ".env").unlink()
+    else:
+        (repo / ".env").write_text(base_env, encoding="utf-8")
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    monkeypatch.setenv("C2_DB_PATH", "./data/c2-dev.db")
+
+    rc = _run_operation(repo, ".env", "backup")
+
+    assert rc == 1
+    assert not (repo / "data" / "backups").exists()
+
+
+def test_empty_db_path_in_base_env_stops(repo):
+    """.env の C2_DB_PATH= は宛先がリポのルートになるので、既定と違うとして止まる（空の DB の控えを作らない）。"""
+    (repo / ".env").write_text("C2_DB_PATH=\n", encoding="utf-8")
+
+    rc = _run_operation(repo, ".env", "backup")
+
+    assert rc == 1
+    assert not (repo / "data" / "backups").exists()
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_base_env_stops_when_only_the_port_left_in_the_shell_differs(repo, monkeypatch, capsys, operation):
+    """ポートが違うと、停止の確認が別のポートを見るので、動いている本番 C2 の DB を書き換えてしまう。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    monkeypatch.setenv("C2_API_PORT", "8101")
+
+    rc = _run_operation(repo, ".env", operation)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+    assert not (repo / "data" / "backups").exists()
+    err = capsys.readouterr().err
+    assert "C2_API_PORT" in err
+    assert "Remove-Item Env:C2_API_PORT" in err
+    assert "Env:C2_DB_PATH" not in err, "外す必要のない変数を案内しない"
+
+
+def test_port_is_compared_with_the_value_in_base_env(repo, monkeypatch):
+    """.env が別のポートを書いていれば、それが期待値。既定の 8100 と比べない。"""
+    prod_db = repo / "data" / "c2.db"
+    (repo / ".env").write_text(f"C2_DB_PATH={prod_db.as_posix()}\nC2_API_PORT=18100\n", encoding="utf-8")
+    monkeypatch.setenv("C2_API_PORT", "8100")
+
+    rc = _run_operation(repo, ".env", "archive")
+
+    assert rc == 1
+    assert _event_ids(prod_db) == ["prod"]
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_base_env_passes_when_values_left_in_the_shell_are_the_same(repo, monkeypatch, operation):
+    """run_prod の後の同じシェルでは、書き方が違っても同じ場所とポートなので止めない。"""
+    prod_db = repo / "data" / "c2.db"
+    monkeypatch.setenv("C2_DB_PATH", "./data/c2.db")
+    monkeypatch.setenv("C2_API_PORT", "8100")
+
+    rc = _run_operation(repo, ".env", operation)
+
+    assert rc == 0
+    assert _event_ids(prod_db) == ROWS_AFTER_OPERATION[operation]
+
+
+def test_backup_of_base_env_copies_the_production_db(repo):
+    """残った値がなければ、本番の控えは本番の中身になる。"""
+    rc = _run_operation(repo, ".env", "backup")
+
+    assert rc == 0
+    backups = list((repo / "data" / "backups").glob("c2_*.db"))
+    assert len(backups) == 1
+    assert _event_ids(backups[0]) == ["prod"]
+
+
+def test_dotenv_disabled_with_base_env_stops_when_the_file_says_otherwise(repo, monkeypatch):
+    """PYTHON_DOTENV_DISABLED で .env が読まれず宛先が既定のままなら、.env と違うので止まる。"""
+    default_db = repo / "data" / "c2.db"
+    before = default_db.read_bytes()
+    prod_db = repo / "data" / "prod.db"
+    _make_db(prod_db, "prod")
+    _write_env(repo / ".env", prod_db)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    rc = _run_operation(repo, ".env", "archive")
+
+    assert rc == 1
+    assert default_db.read_bytes() == before
+    assert _event_ids(prod_db) == ["prod"]
+
+
 # ─── 分離された DB を指しているとき、本番を明示したとき ──────────────────
 
 
@@ -421,7 +586,7 @@ def test_operation_passes_with_isolated_env_file(repo, operation):
 
 @pytest.mark.parametrize("operation", OPERATIONS)
 def test_operation_passes_with_explicit_base_env(repo, operation):
-    """--env .env は本番を明示した操作なので止めない。"""
+    """--env .env は本番を明示した操作なので、宛先が .env のとおりなら止めない。"""
     prod_db = repo / "data" / "c2.db"
 
     rc = _run_operation(repo, ".env", operation)
