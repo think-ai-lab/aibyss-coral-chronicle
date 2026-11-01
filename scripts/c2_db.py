@@ -43,7 +43,8 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
 
 前提:
     - restore / delete は C2 サービスが停止していること（ポート listening でチェック）
-    - .env (本番プロファイル) または .env.dev (開発プロファイル) が存在すること
+    - restore / delete は --env の env ファイル（既定 .env、開発は .env.dev）が存在すること。
+      なければ exit 1 で止まる。backup は読むだけなので警告のみで進む
     - python-dotenv が依存に含まれていること（reindex.py と同じ）
 """
 
@@ -481,6 +482,42 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
 # ──────────────────────────────────────────────────────────────
 # env bootstrap (reindex.py と同じパターン)
 # ──────────────────────────────────────────────────────────────
+def _resolve_env_path(env_file: str) -> Path:
+    """--env の値を絶対パスへ解決する。相対パスはリポルート基準。"""
+    env_path = Path(env_file)
+    if not env_path.is_absolute():
+        env_path = REPO_ROOT / env_path
+    return env_path.resolve()
+
+
+def _require_env_file(env_file: str, command: str) -> int:
+    """書き換え系の操作の前に、指定の env ファイルがあることを確かめる。
+
+    WHY: ファイルがないまま進むと C2_DB_PATH が .env の値か既定値のまま、つまり本番 DB を
+    指したままになる。dev のつもりの restore / delete が本番を上書きする窓を閉じる。
+
+    Args:
+        env_file: --env に渡された値（既定は .env）。
+        command: 実行しようとしているサブコマンド名（メッセージ用）。
+
+    Returns:
+        終了コード（0=あり、1=なし）。
+    """
+    env_path = _resolve_env_path(env_file)
+    if env_path.is_file():
+        return 0
+    print(f"[c2-db] ERROR: env file not found: {env_path}", file=sys.stderr)
+    print(
+        f"[c2-db]        {command} stopped: without it, C2_DB_PATH may point at the production DB.",
+        file=sys.stderr,
+    )
+    print(
+        "[c2-db]        Create it from the matching .example file, or pass the right file with --env.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def _bootstrap_env(env_file: str) -> None:
     """.env (base) → 指定 env ファイル（あれば overlay）の順で読み込む。
 
@@ -503,11 +540,7 @@ def _bootstrap_env(env_file: str) -> None:
         load_dotenv(base_path, override=False)
         print(f"[c2-db] env loaded (base): {base_path}", file=sys.stderr)
 
-    target_path = Path(env_file)
-    if not target_path.is_absolute():
-        target_path = (REPO_ROOT / env_file).resolve()
-    else:
-        target_path = target_path.resolve()
+    target_path = _resolve_env_path(env_file)
 
     if target_path != base_path:
         if target_path.is_file():
@@ -532,7 +565,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--env",
         default=".env",
-        help="読み込む env ファイル（default: .env、dev なら --env .env.dev）",
+        help=(
+            "読み込む env ファイル（default: .env、dev なら --env .env.dev）。"
+            "restore / delete はこのファイルがなければ止まる"
+        ),
     )
 
     sub = parser.add_subparsers(
@@ -627,7 +663,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    # 3. dispatch
+    # 3. 書き換え系は env ファイルがなければ止める
+    if args.command in ("restore", "delete"):
+        rc = _require_env_file(args.env, args.command)
+        if rc != 0:
+            return rc
+
+    # 4. dispatch
     if args.command == "backup":
         return cmd_backup(args)
     elif args.command == "restore":

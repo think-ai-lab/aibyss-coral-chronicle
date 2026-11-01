@@ -98,6 +98,11 @@
       でチェック）。先に aibyss-workspace/scripts/aibyss.ps1 stop で停止すること。
       backup は sqlite3.backup() のオンライン API なので起動中でも安全。
 
+    【env ファイルがないとき】
+      restore / delete は対象モードの env ファイル（dev: .env.dev、prod: .env）が
+      なければ exit 1 で止まる。ないまま進むと C2_DB_PATH が本番 DB を指したままに
+      なるため。backup は読むだけなので警告のみで進む。
+
     【バックアップ方式】
       Python sqlite3.backup() API による一貫スナップショット。WAL モード移行時
       にも安全に動く設計。出力先は data/backups/ で gitignore 済み。
