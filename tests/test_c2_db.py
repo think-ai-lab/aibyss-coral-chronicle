@@ -733,6 +733,44 @@ def test_hard_delete_dry_run_without_filter_does_not_ask(repo, monkeypatch):
     assert prod_db.read_bytes() == before
 
 
+# ─── --hard-delete のない delete の、効かないオプション ─────────────────
+
+
+@pytest.mark.parametrize(
+    "ignored_args",
+    [
+        pytest.param(["--dry-run"], id="dry_run"),
+        pytest.param(["--before", "2026-04-01"], id="before"),
+        pytest.param(["--stream-id", "s"], id="stream_id"),
+        pytest.param(["--type", "tts.done"], id="type"),
+        pytest.param(["--before", ""], id="before_empty"),
+    ],
+)
+@pytest.mark.parametrize("env_arg", [".env.dev", ".env"])
+def test_delete_without_hard_delete_rejects_options_that_would_not_work(repo, capsys, env_arg, ignored_args):
+    """--hard-delete の書き忘れを黙って通さない。
+
+    WHY: --dry-run や --before は --hard-delete でしか効かない。無視して進むと、何も変えないつもりの -DryRun -Yes が
+    本当にアーカイブして DB を空にする。
+    """
+    prod_db = repo / "data" / "c2.db"
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    _write_env(repo / ".env.dev", dev_db)
+    prod_before = prod_db.read_bytes()
+    dev_before = dev_db.read_bytes()
+
+    rc = c2_db.main(["--env", env_arg, "delete", *ignored_args, "--yes"])
+
+    assert rc == 2
+    assert prod_db.read_bytes() == prod_before
+    assert dev_db.read_bytes() == dev_before
+    assert not (repo / "data" / "backups").exists()
+    err = capsys.readouterr().err
+    assert ignored_args[0] in err
+    assert "--hard-delete" in err
+
+
 # ─── sqlite-vec の仮想テーブルを持つ、実物の形の DB ──────────────────────
 
 

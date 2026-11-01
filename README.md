@@ -250,7 +250,7 @@ dev のつもりの操作で本番を書き換えず、本番のつもりの操�
 
 本番を触るときは `--env .env`（`c2-db.ps1` なら `prod`）を指定する。別の DB を触るときは、シェルに `C2_DB_PATH` を立てるのではなく、`--env` に別のファイルを渡す。`backup` は env ファイルがなくても警告のみで進む（読むだけなので）。
 
-`delete --hard-delete` は退避を作らず、戻せない。フィルタなしの全削除は `--yes` でも `DELETE ALL` の入力を求める（`--yes` が飛ばすのはフィルタつきの確認だけ。`--dry-run` は任意）。
+`delete --hard-delete` は退避を作らず、戻せない。フィルタなしの全削除は `--yes` でも `DELETE ALL` の入力を求める（`--yes` が飛ばすのはフィルタつきの確認だけ。`--dry-run` は任意）。`--dry-run`, `--before`, `--stream-id`, `--type` は `--hard-delete` でしか効かないので、`--hard-delete` のない `delete` に付けると exit 2 で拒否する（書き忘れたまま全部をアーカイブしない）。
 
 ---
 

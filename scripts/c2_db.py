@@ -368,7 +368,34 @@ def cmd_delete(args: argparse.Namespace) -> int:
                            append-only 思想に最も忠実。
       - --hard-delete: 真の DELETE 文を発行。フィルタ可能（--before / --stream-id / --type）。
                        append-only 違反だが運用上の必要性に対応。
+
+    Returns:
+        終了コード（0=完了、1=失敗か停止、2=--hard-delete でしか効かないオプションを archive に指定した）。
     """
+    # WHY: --dry-run とフィルタは --hard-delete でしか効かない。黙って無視すると、--hard-delete を書き忘れた
+    #      --dry-run --yes が、何も変えないつもりのまま本当にアーカイブして DB を空にする。
+    if not args.hard_delete:
+        given = [
+            flag
+            for flag, is_given in (
+                ("--dry-run", args.dry_run),
+                ("--before", args.before is not None),
+                ("--stream-id", args.stream_id is not None),
+                ("--type", args.event_type is not None),
+            )
+            if is_given
+        ]
+        if given:
+            print(
+                f"[c2-db] ERROR: {', '.join(given)} only work with --hard-delete. Nothing was changed.",
+                file=sys.stderr,
+            )
+            print(
+                "[c2-db]        Add --hard-delete to use them, or remove them to archive the whole DB.",
+                file=sys.stderr,
+            )
+            return 2
+
     db_path = _resolve_db_path()
     port = _resolve_port()
 
@@ -379,18 +406,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
     if args.hard_delete:
         return _do_hard_delete(db_path, args)
-    else:
-        # archive モードでフィルタ系オプションが指定されていたら警告
-        if args.before or args.stream_id or args.event_type:
-            print(
-                "[c2-db] WARN: --before / --stream-id / --type are ignored in archive mode.",
-                file=sys.stderr,
-            )
-            print(
-                "[c2-db]       Use --hard-delete to apply filters.",
-                file=sys.stderr,
-            )
-        return _do_archive_and_init(db_path, args)
+    return _do_archive_and_init(db_path, args)
 
 
 def _do_archive_and_init(db_path: Path, args: argparse.Namespace) -> int:
