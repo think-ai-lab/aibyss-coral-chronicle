@@ -206,7 +206,7 @@ function Show-C2DbHelp {
     Write-Host "  .\scripts\c2-db.ps1 -Detailed   " -NoNewline; Write-Host "# Get-Help -Full（全オプション・全例）" -ForegroundColor Gray
     Write-Host ""
     Write-Host "── append-only な正史を尊重するため、delete は default で archive モード ──" -ForegroundColor Gray
-    Write-Host "── -HardDelete は明示 opt-in（dry-run / 確認プロンプト必須） ──" -ForegroundColor Gray
+    Write-Host "── -HardDelete は明示 opt-in（確認プロンプト必須、-DryRun は任意。全削除は -Yes でも DELETE ALL の入力を求める） ──" -ForegroundColor Gray
     Write-Host ""
 }
 

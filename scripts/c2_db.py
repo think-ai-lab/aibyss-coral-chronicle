@@ -32,7 +32,8 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
 
     2. --hard-delete モードは append-only 違反だが、運用上必要な場面（個人情報除去、
        ストレージ縮小、テストデータ整理）のために提供する。明示的な opt-in が必要で、
-       確認プロンプトと dry-run を必須化する。
+       確認プロンプトを必須にする（--dry-run は任意）。--yes で飛ばせるのはフィルタつきの
+       確認だけで、フィルタなしの全削除は --yes でも DELETE ALL の入力を求める。
 
     3. embeddings / raw_events_vec は派生データなので、--no-embeddings で
        バックアップから除外できる。リストア後は scripts/reindex.py --force で
@@ -425,16 +426,27 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
             return 0
 
         # 確認プロンプト
-        if not args.yes:
+        # WHY: --yes が飛ばすのはフィルタつきの確認だけ。全削除は --stream-id などの書き忘れでも起き、退避なしで
+        #      正史が消えるので、--yes を付けても入力を求める。
+        if not has_filter or not args.yes:
             print()
             print("[c2-db] WARNING: This violates the append-only invariant on raw_events.")
             print("[c2-db]          Consider archive mode (default, no --hard-delete) instead.")
             if not has_filter:
                 # 全削除はさらに強い確認
-                ans = input(
-                    f"[c2-db]          Type 'DELETE ALL' to PERMANENTLY delete all "
-                    f"{target_count} record(s): "
-                ).strip()
+                try:
+                    ans = input(
+                        f"[c2-db]          Type 'DELETE ALL' to PERMANENTLY delete all "
+                        f"{target_count} record(s): "
+                    ).strip()
+                except EOFError:
+                    # --yes で流す自動化には標準入力がないことがある。答えがないので消さない
+                    print(
+                        "[c2-db] ERROR: deleting all records needs the input 'DELETE ALL', "
+                        "even with --yes. Nothing was deleted.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 if ans != "DELETE ALL":
                     print("[c2-db] CANCELLED")
                     return 0
@@ -827,7 +839,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_delete.add_argument(
         "--yes",
         action="store_true",
-        help="確認プロンプトをスキップ（自動化用）",
+        help="確認プロンプトをスキップ（自動化用）。--hard-delete の全削除は --yes でも DELETE ALL の入力を求める",
     )
 
     return parser

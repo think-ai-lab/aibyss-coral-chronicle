@@ -118,7 +118,8 @@ def _run_operation(repo: Path, env_arg: str, operation: str) -> int:
     elif operation == "archive":
         command = ["delete", "--yes"]
     else:
-        command = ["delete", "--hard-delete", "--yes"]
+        # _make_db の行の stream_id。フィルタなしの全削除は --yes でも入力を求めるので、ここでは使わない
+        command = ["delete", "--hard-delete", "--stream-id", "s", "--yes"]
     return c2_db.main(["--env", env_arg, *command])
 
 
@@ -624,6 +625,107 @@ def test_operation_passes_when_bom_is_on_a_comment_line(repo):
 
     assert rc == 0
     assert _event_ids(dev_db) == []
+    assert prod_db.read_bytes() == before
+
+
+# ─── --hard-delete の確認 ─────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("answer", "rows_left"),
+    [
+        pytest.param("DELETE ALL", [], id="confirmed"),
+        pytest.param("yes", ["prod"], id="plain_yes_is_not_enough"),
+        pytest.param("", ["prod"], id="empty"),
+    ],
+)
+def test_hard_delete_without_filter_asks_even_with_yes(repo, monkeypatch, answer, rows_left):
+    """フィルタなしの全削除は --yes でも DELETE ALL の入力を求める。
+
+    WHY: -StreamId や -Before の書き忘れでも起きる操作で、退避なしで正史が消える。--yes が飛ばすのは
+    フィルタつきの確認だけにする。
+    """
+    prod_db = repo / "data" / "c2.db"
+    prompts: list[str] = []
+
+    def fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return answer
+
+    monkeypatch.setattr("builtins.input", fake_input)
+
+    rc = c2_db.main(["--env", ".env", "delete", "--hard-delete", "--yes"])
+
+    assert rc == 0
+    assert len(prompts) == 1
+    assert "DELETE ALL" in prompts[0]
+    assert _event_ids(prod_db) == rows_left
+
+
+def test_hard_delete_without_filter_stops_when_nobody_can_answer(repo, monkeypatch, capsys):
+    """自動化で標準入力がなければ、消さずに exit 1 で止まり、理由を出す（traceback にしない）。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+
+    def no_stdin(_prompt: str = "") -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_stdin)
+
+    rc = c2_db.main(["--env", ".env", "delete", "--hard-delete", "--yes"])
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+    assert "DELETE ALL" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "filter_args",
+    [
+        pytest.param(["--stream-id", "s"], id="stream_id"),
+        pytest.param(["--before", "2030-01-01"], id="before"),
+        pytest.param(["--type", "tts.done"], id="type"),
+    ],
+)
+def test_hard_delete_with_filter_does_not_ask_with_yes(repo, monkeypatch, filter_args):
+    """フィルタつきは --yes で確認を飛ばせる（自動化の口を残す）。"""
+    prod_db = repo / "data" / "c2.db"
+
+    def must_not_ask(_prompt: str = "") -> str:
+        raise AssertionError("--yes のフィルタつきは確認を求めない")
+
+    monkeypatch.setattr("builtins.input", must_not_ask)
+
+    rc = c2_db.main(["--env", ".env", "delete", "--hard-delete", *filter_args, "--yes"])
+
+    assert rc == 0
+    assert _event_ids(prod_db) == []
+
+
+def test_hard_delete_with_filter_asks_without_yes(repo, monkeypatch):
+    """--yes がなければ、フィルタつきも確認を求める。"""
+    prod_db = repo / "data" / "c2.db"
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "no")
+
+    rc = c2_db.main(["--env", ".env", "delete", "--hard-delete", "--stream-id", "s"])
+
+    assert rc == 0
+    assert _event_ids(prod_db) == ["prod"]
+
+
+def test_hard_delete_dry_run_without_filter_does_not_ask(repo, monkeypatch):
+    """dry-run は何も変えないので確認を求めない。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+
+    def must_not_ask(_prompt: str = "") -> str:
+        raise AssertionError("dry-run は確認を求めない")
+
+    monkeypatch.setattr("builtins.input", must_not_ask)
+
+    rc = c2_db.main(["--env", ".env", "delete", "--hard-delete", "--dry-run", "--yes"])
+
+    assert rc == 0
     assert prod_db.read_bytes() == before
 
 
