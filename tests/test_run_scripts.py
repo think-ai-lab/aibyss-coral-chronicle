@@ -34,3 +34,24 @@ def test_uv_line_is_frozen_and_listens_only_on_loopback(script):
     assert len(uv_lines) == 1, uv_lines
     assert uv_lines[0].startswith("uv run --frozen ")
     assert re.findall(r"--host\s+(\S+)", uv_lines[0]) == ["127.0.0.1"]
+
+
+@pytest.mark.parametrize("script", RUN_SCRIPTS)
+def test_frozen_comment_says_the_environment_can_still_sync(script):
+    """uv の行のコメントは、venv がずれていれば同期されることを隠さない。
+
+    WHY: --frozen は uv.lock を書き換えないだけで、起動の時点で依存を入れ替えることはある。
+    「依存が動かない」と読めると、配信の直前に同期が走りうることを見落とす。
+    """
+    lines = _script_lines(script)
+    uv_index = next(i for i, line in enumerate(lines) if _UV_LINE.match(line))
+    comments: list[str] = []
+    for line in reversed(lines[:uv_index]):
+        if not line.lstrip().startswith("#"):
+            break
+        comments.append(line)
+    comment_block = "\n".join(comments)
+
+    assert "--frozen" in comment_block
+    assert "同期" in comment_block
+    assert "依存が動かない" not in comment_block
