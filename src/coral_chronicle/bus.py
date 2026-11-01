@@ -6,6 +6,7 @@ bus.py — Redis Streams Consumer
   - XREADGROUP でブロッキング読み取りし、Event Envelope を append_event() に渡す
   - inserted / duplicate のいずれでも処理完了とみなし XACK する
   - JSON decode 失敗・schema 不正は error ログ + XACK（poison pill 回避）
+  - XREADGROUP が成功した時刻を記録する（GET /health が consumer の鮮度を判定する材料）
 
 【Redis Streams メッセージ規約 (v0.1)】
   XADD <stream_key> * event '<Event Envelope JSON 文字列>'
@@ -24,6 +25,7 @@ import json
 import logging
 import os
 import socket
+import time
 
 import jsonschema
 import redis.asyncio as aioredis
@@ -48,6 +50,45 @@ def _group_name() -> str:
 def _consumer_name() -> str:
     default = f"{socket.gethostname()}-{os.getpid()}"
     return os.environ.get("REDIS_CONSUMER_NAME", default)
+
+
+# ─── 読み取りの鮮度（GET /health の材料） ──────────────────────────
+
+# 最後の読み取り成功からこの秒数を超えたら、consumer は止まっているとみなす。
+# WHY: 健全な consumer は新着がなくても BLOCK の 2 秒ごとに応答を受け取る。10 秒の空白は
+#      一時的な揺れではなく、Redis 不通やグループの消失を指す。
+READ_STALE_AFTER_SEC = 10.0
+
+# WHY: テストが時計を差し替えて、sleep せずに「10 秒経った」状態を作れるようにする。
+#      壁時計は時刻合わせで飛ぶので monotonic を使う。
+_monotonic = time.monotonic
+
+# 最後に XREADGROUP が成功した時刻。まだ一度も成功していなければ None。
+# consume_loop だけが書き、/health が読む。同じイベントループで動くのでロックは要らない。
+_last_read_at: float | None = None
+
+
+def consumer_enabled() -> bool:
+    """consumer を動かす構成か（REDIS_URL が空でないか）を返す。"""
+    return bool(_redis_url())
+
+
+def _record_read_success() -> None:
+    """XREADGROUP が成功した時刻を記録する。"""
+    global _last_read_at
+    _last_read_at = _monotonic()
+
+
+def last_read_age_sec() -> float | None:
+    """
+    最後に XREADGROUP が成功してからの経過秒数を返す。
+
+    Returns:
+        経過秒数（小数第 3 位まで）。まだ一度も成功していなければ None。
+    """
+    if _last_read_at is None:
+        return None
+    return round(_monotonic() - _last_read_at, 3)
 
 
 # ─── Consumer Group 作成 ───────────────────────────────────────────
@@ -173,6 +214,9 @@ async def consume_loop() -> None:
 
     REDIS_URL が空文字の場合は Consumer を起動せずに即座に終了する
     （テスト環境 / Redis 未使用時の無害スキップ）。
+
+    XREADGROUP が成功するたびに時刻を記録する。失敗している間は時刻が進まないので、
+    タスクが生きたまま読めなくなった状態を GET /health が見つけられる。
     """
     redis_url = _redis_url()
     if not redis_url:
@@ -212,6 +256,9 @@ async def consume_loop() -> None:
                 logger.error("XREADGROUP エラー（リトライ待機 1s）: %s", exc)
                 await asyncio.sleep(1)
                 continue
+
+            # 新着なしの空応答も「Redis と話せている」証拠なので成功に数える
+            _record_read_success()
 
             if not response:
                 # block タイムアウト: 新着なし → ループ継続

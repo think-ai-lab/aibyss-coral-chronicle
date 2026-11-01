@@ -42,6 +42,8 @@ async def lifespan(app: FastAPI):
 
     # Redis Streams Consumer をバックグラウンドで起動する
     consumer_task = asyncio.create_task(consume_loop(), name="bus-consumer")
+    # GET /health がタスクの生死を読めるように置く
+    app.state.consumer_task = consumer_task
     logger.info("Bus consumer タスク起動")
 
     # Sprint Axis C: Embedding Deriver をバックグラウンドで起動する

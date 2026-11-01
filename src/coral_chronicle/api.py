@@ -6,6 +6,7 @@ api.py — FastAPI ルーター
   GET  /timeline        — stream_idx ASC でイベント一覧を返す
   GET  /retrieve        — RAG 用の意味検索（v0.1: LIKE ベース / v0.2: sqlite-vec 予定）
   GET  /retrieve/recent — 会話履歴の時系列取得（stream_id 単位の直近 N 件）
+  GET  /health          — consumer が記録を続けているか（起動確認・点検用）
 
 【設計契約メモ】(system.md §2.2)
   POST /events は補助入口。
@@ -18,10 +19,11 @@ import time
 from typing import Any
 
 import jsonschema
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from .bus import READ_STALE_AFTER_SEC, consumer_enabled, last_read_age_sec
 from .db import (
     VecExtensionNotAvailable,
     append_event,
@@ -373,4 +375,48 @@ async def get_retrieve_recent(
             "elapsed_ms": elapsed_ms,
             "search_mode": "recent",
         },
+    )
+
+
+# ─── GET /health ─────────────────────────────────────────────────
+#
+# listen しているかだけでは判定にならない。consumer のタスクが例外で終わっても API は
+# 応答を続けるので、「歴史書が記録を続けているか」はタスクの生死と読み取りの鮮度で見る。
+
+@router.get("/health")
+async def get_health(request: Request) -> JSONResponse:
+    """
+    Bus consumer が記録を続けているかを返す。
+
+    Response:
+      200 {"status": "disabled"}
+          REDIS_URL が空で、consumer を動かさない構成
+      200 {"status": "ok", "last_read_age_sec": 0.8}
+          タスクが生きていて、最後の XREADGROUP 成功（空応答を含む）から 10 秒以内
+      503 {"status": "degraded", "reason": "consumer_stopped", "last_read_age_sec": 12.3 | null}
+          タスクが終了している、または起動していない
+      503 {"status": "degraded", "reason": "consumer_stale", "last_read_age_sec": 15.1 | null}
+          タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない
+          （Redis 不通やグループの消失など。起動直後の最初の読み取りが返るまでもここに入る）
+    """
+    if not consumer_enabled():
+        return JSONResponse(status_code=200, content={"status": "disabled"})
+
+    # lifespan が置くタスク。lifespan を通らない起動では属性自体がない
+    consumer_task = getattr(request.app.state, "consumer_task", None)
+    age = last_read_age_sec()
+
+    if consumer_task is None or consumer_task.done():
+        reason = "consumer_stopped"
+    elif age is None or age > READ_STALE_AFTER_SEC:
+        reason = "consumer_stale"
+    else:
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ok", "last_read_age_sec": age},
+        )
+
+    return JSONResponse(
+        status_code=503,
+        content={"status": "degraded", "reason": reason, "last_read_age_sec": age},
     )

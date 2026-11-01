@@ -2,8 +2,14 @@
 tests/test_api.py — HTTP エンドポイントの結合テスト
 """
 
+import asyncio
+import contextlib
 import copy
 import uuid
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
 
 
 async def test_post_event_201(client, base_event):
@@ -688,3 +694,199 @@ async def test_retrieve_recent_search_mode_field(client, base_event):
     assert resp.status_code == 200
     body = resp.json()
     assert body.get("search_mode") == "recent"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# GET /health
+# ═══════════════════════════════════════════════════════════════════
+#
+# consumer のタスクと時計をテストから置く。lifespan を通さないので consume_loop は動かず、
+# Redis へは接続しない。時計を差し替えるので、sleep せずに「10 秒経った」状態を作れる。
+
+_HEALTH_NOW = 1000.0
+
+
+@pytest.fixture
+def health_state(monkeypatch):
+    """consumer を動かす構成にして、タスクと最後の読み取りを置く関数を返す。
+
+    REDIS_URL は閉じたポートを指す文字列で、ここでは接続に使わない。
+    関数を呼ばなければ、タスクが起動せず一度も読めていない状態のままになる。
+    """
+    from coral_chronicle import bus
+    from coral_chronicle.main import app
+
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setattr(bus, "_monotonic", lambda: _HEALTH_NOW)
+    monkeypatch.setattr(bus, "_last_read_at", None)
+
+    def place(task: asyncio.Task, last_read_age: float | None) -> None:
+        """task を consumer として置き、last_read_age 秒前に読めたことにする（None は未読）。"""
+        monkeypatch.setattr(app.state, "consumer_task", task, raising=False)
+        if last_read_age is not None:
+            monkeypatch.setattr(bus, "_last_read_at", _HEALTH_NOW - last_read_age)
+
+    return place
+
+
+@pytest_asyncio.fixture
+async def alive_consumer_task():
+    """生きている consumer の代役。cancel されるまで待ち続ける。"""
+    task = asyncio.create_task(asyncio.Event().wait())
+    yield task
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def _finished_task(exc: Exception | None) -> asyncio.Task:
+    """終了済みのタスクを返す。exc を渡すと、その例外で落ちたタスクになる。"""
+
+    async def body() -> None:
+        if exc is not None:
+            raise exc
+
+    task = asyncio.create_task(body())
+    await asyncio.wait([task])
+    if exc is not None:
+        task.exception()  # 取り出し済みにして、GC 時の "never retrieved" 警告を防ぐ
+    return task
+
+
+async def test_health_disabled_when_redis_url_empty(client):
+    """REDIS_URL が空なら consumer を動かさない構成なので、タスクがなくても 200 disabled。"""
+    # conftest が REDIS_URL を空にしている
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "disabled"}
+
+
+async def test_health_ok_when_task_alive_and_read_is_fresh(
+    client, health_state, alive_consumer_task
+):
+    """タスクが生きていて読み取りが新しければ 200 ok と経過秒数を返す。"""
+    health_state(alive_consumer_task, last_read_age=3.5)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "last_read_age_sec": 3.5}
+
+
+async def test_health_ok_at_exactly_stale_limit(client, health_state, alive_consumer_task):
+    """ちょうど 10 秒はまだ ok（10 秒を超えたら古いとみなす）。"""
+    health_state(alive_consumer_task, last_read_age=10.0)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "last_read_age_sec": 10.0}
+
+
+async def test_health_503_when_task_alive_but_read_is_stale(
+    client, health_state, alive_consumer_task
+):
+    """タスクが生きていても Redis 不通で読めなければ（時刻が古ければ）503 consumer_stale。"""
+    health_state(alive_consumer_task, last_read_age=10.5)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "reason": "consumer_stale",
+        "last_read_age_sec": 10.5,
+    }
+
+
+async def test_health_503_when_task_alive_but_never_read(
+    client, health_state, alive_consumer_task
+):
+    """一度も読めていなければ 503 consumer_stale で、経過秒数は null。"""
+    health_state(alive_consumer_task, last_read_age=None)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "reason": "consumer_stale",
+        "last_read_age_sec": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [pytest.param(None, id="returned"), pytest.param(RuntimeError("simulated"), id="crashed")],
+)
+async def test_health_503_when_task_finished(client, health_state, exc):
+    """タスクが終わっていれば、読み取りが新しくても 503 consumer_stopped。
+
+    鮮度だけを見ると、落ちた直後の 10 秒間は ok と答えてしまう。
+    """
+    health_state(await _finished_task(exc), last_read_age=1.0)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "reason": "consumer_stopped",
+        "last_read_age_sec": 1.0,
+    }
+
+
+async def test_health_503_when_task_never_started(client, health_state):
+    """タスクが一度も起動していなければ 503 consumer_stopped で、経過秒数は null。"""
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "reason": "consumer_stopped",
+        "last_read_age_sec": None,
+    }
+
+
+async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch):
+    """lifespan が起動した本物の consume_loop の読み取りで 200 になり、停止で 503 へ戻る。
+
+    タスクの登録や時刻の更新のつなぎ込みが切れると、上のテストは緑のまま実際の /health だけが
+    503 を返し続ける。Redis クライアントだけを偽物にして、起動から停止まで通しで確かめる。
+    """
+    from coral_chronicle import bus
+    from coral_chronicle.main import app, lifespan
+
+    second_read_started = asyncio.Event()
+    read_count = 0
+
+    async def fake_xreadgroup(**_kwargs):
+        nonlocal read_count
+        read_count += 1
+        if read_count == 1:
+            return []  # BLOCK がタイムアウトした空応答
+        second_read_started.set()
+        await asyncio.Event().wait()  # 2 回目は新着待ちのまま、lifespan の終了で cancel される
+
+    fake_client = AsyncMock()
+    fake_client.xreadgroup = fake_xreadgroup
+
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
+    monkeypatch.setattr(bus, "_last_read_at", None)
+    # lifespan が置くタスクを、テストの後で消してもらうための登録
+    monkeypatch.setattr(app.state, "consumer_task", None, raising=False)
+    # setup_logging はルートロガーを書き換えるので、他のテストへ持ち越さない
+    monkeypatch.setattr("coral_chronicle.main.setup_logging", lambda: None)
+
+    async with lifespan(app):
+        await asyncio.wait_for(second_read_started.wait(), timeout=5)
+        resp_running = await client.get("/health")
+
+    resp_stopped = await client.get("/health")
+
+    assert resp_running.status_code == 200
+    assert resp_running.json()["status"] == "ok"
+    assert resp_stopped.status_code == 503
+    assert resp_stopped.json()["reason"] == "consumer_stopped"

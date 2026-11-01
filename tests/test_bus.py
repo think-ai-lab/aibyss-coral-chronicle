@@ -7,6 +7,8 @@ tests/test_bus.py — bus.py の単体テスト（Redis 本体不要、fake clie
   - XACK が呼ばれているかを検証する
 """
 
+import asyncio
+import itertools
 import json
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -401,3 +403,66 @@ async def test_process_message_enqueue_failure_does_not_stop_xack(
 
     # 例外は握り潰されて XACK は必ず実行される
     fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"32-0")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# consume_loop: 読み取り成功の時刻 (GET /health の材料)
+# ═══════════════════════════════════════════════════════════════════
+
+
+async def _run_consume_loop(monkeypatch, read_results: list) -> None:
+    """Redis に接続せず、xreadgroup が read_results を順に返す consume_loop を流す。
+
+    read_results の中の例外は raise される。最後に CancelledError を置くとループが正常に抜ける。
+    """
+    from coral_chronicle import bus
+
+    fake_client = AsyncMock()
+    fake_client.xreadgroup = AsyncMock(side_effect=read_results)
+
+    # conftest は REDIS_URL を空にして consumer を止めているので、ここだけ有効にする。
+    # from_url を差し替えるので接続はしない。
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
+
+    await bus.consume_loop()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(None, id="block_timeout_none"),
+        pytest.param([], id="block_timeout_empty"),
+        pytest.param([(b"aibyss:events", [(b"1-0", {b"event": b"{}"})])], id="with_message"),
+    ],
+)
+async def test_consume_loop_records_read_time_on_success(monkeypatch, response):
+    """新着なしの空応答も含めて、XREADGROUP が成功したら時刻を記録する。"""
+    from coral_chronicle import bus
+
+    monkeypatch.setattr(bus, "_monotonic", lambda: 1000.0)
+    monkeypatch.setattr(bus, "_last_read_at", None)
+
+    with patch.object(bus, "_process_message", new=AsyncMock()):
+        await _run_consume_loop(monkeypatch, [response, asyncio.CancelledError()])
+
+    assert bus._last_read_at == 1000.0
+
+
+async def test_consume_loop_keeps_read_time_on_redis_error(monkeypatch):
+    """XREADGROUP が RedisError のときは時刻を進めない（/health が古さに気づくための前提）。"""
+    from coral_chronicle import bus
+
+    # 呼ばれるたびに進む時計。失敗でも記録してしまうと 1001.0 になる
+    ticks = itertools.count(1000.0)
+    monkeypatch.setattr(bus, "_monotonic", lambda: next(ticks))
+    monkeypatch.setattr(bus, "_last_read_at", None)
+
+    # リトライ待ちの 1 秒を実際には待たない
+    with patch.object(bus.asyncio, "sleep", new=AsyncMock()):
+        await _run_consume_loop(
+            monkeypatch,
+            [[], bus.aioredis.RedisError("connection lost"), asyncio.CancelledError()],
+        )
+
+    assert bus._last_read_at == 1000.0
