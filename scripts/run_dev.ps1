@@ -7,7 +7,8 @@
 # 【env 読み込み順 (後勝ち)】
 #   1. .env       (本番と共通の設定を継承)
 #   2. .env.dev   (dev プロファイル固有の上書き)
-#   → プロセス環境変数 > .env.dev > .env の優先度
+#   → .env.dev > .env > プロセス環境変数 の優先度
+#     (どちらも -Override で読むので、シェルで立てた値はファイルの値に負ける)
 #
 # 前提:
 #   - Redis が起動中 (docker compose up -d redis)

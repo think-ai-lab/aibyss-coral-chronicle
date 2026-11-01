@@ -4,6 +4,7 @@ tests/test_run_scripts.py — scripts/run_dev.ps1 と run_prod.ps1 の起動行�
 PowerShell で流さず、文字列として確かめる。流すと実の env ファイルを読んで C2 が起動してしまうので。
 """
 
+import itertools
 import re
 from pathlib import Path
 
@@ -55,3 +56,27 @@ def test_frozen_comment_says_the_environment_can_still_sync(script):
     assert "--frozen" in comment_block
     assert "同期" in comment_block
     assert "依存が動かない" not in comment_block
+
+
+@pytest.mark.parametrize(
+    ("script", "stated_priority", "load_count"),
+    [
+        ("run_dev.ps1", ".env.dev > .env > プロセス環境変数", 2),
+        ("run_prod.ps1", ".env > プロセス環境変数", 1),
+    ],
+)
+def test_header_states_the_env_priority_the_script_implements(
+    script, stated_priority, load_count
+):
+    """先頭コメントの優先順は実動と同じ。どの読み込みも -Override なので env ファイルが勝つ。
+
+    WHY: 逆に書いてあると、シェルで立てた値で上書きしたつもりの起動が別の設定で動く。
+    -Override を外すときにコメントも直すよう、読み込みの行と一緒に確かめる。
+    """
+    lines = _script_lines(script)
+    header = "\n".join(itertools.takewhile(lambda line: line.startswith("#"), lines))
+    load_lines = [line.strip() for line in lines if line.strip().startswith("Import-DotEnvFile -Path")]
+
+    assert stated_priority in header
+    assert len(load_lines) == load_count, load_lines
+    assert all(line.endswith(" -Override") for line in load_lines), load_lines
