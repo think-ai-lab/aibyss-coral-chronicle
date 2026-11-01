@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import copy
 import json
+import os
 import uuid
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -982,7 +984,24 @@ async def test_health_follows_append_failures_through_process_message(
     assert resp_recovered.json()["status"] == "ok"
 
 
-async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch):
+@pytest.fixture
+def readable_schema(tmp_path, monkeypatch):
+    """lifespan の確認を通る小さなスキーマを置く。
+
+    WHY: このテストの関心は配線で、スキーマの中身ではない。aibyss-workspace が兄弟にない
+    clone でも同じ結果になるよう、実物のスキーマに頼らない。
+    """
+    from coral_chronicle import db
+
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text('{"type": "object"}', encoding="utf-8")
+    monkeypatch.setenv("AIBYSS_SCHEMA_PATH", str(schema_file))
+    # 読み直させる。読んだ小さなスキーマが他のテストへ残らないよう、monkeypatch に戻してもらう
+    monkeypatch.setattr(db, "_VALIDATOR", None)
+    monkeypatch.setattr(db, "_SCHEMA", None)
+
+
+async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch, readable_schema):
     """lifespan が起動した本物の consume_loop の読み取りで 200 になり、停止で 503 へ戻る。
 
     タスクの登録や時刻の更新のつなぎ込みが切れると、上のテストは緑のまま実際の /health だけが
@@ -1026,3 +1045,67 @@ async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch)
     assert resp_stopped.status_code == 503
     assert resp_stopped.json()["reason"] == "consumer_stopped"
     assert resp_stopped.json()["stream"] == _HEALTH_STREAM
+
+
+# ═══════════════════════════════════════════════════════════════════
+# lifespan: スキーマを読めない C2 は起動しない
+# ═══════════════════════════════════════════════════════════════════
+
+
+@pytest.fixture
+def stoppable_lifespan(monkeypatch):
+    """スキーマを読み直す状態で lifespan を流す準備をして、(app, lifespan) を返す。"""
+    from coral_chronicle import db
+    from coral_chronicle.main import app, lifespan
+
+    # キャッシュが残っていると読み直さないので空にする。テストの後は monkeypatch が元へ戻す
+    monkeypatch.setattr(db, "_VALIDATOR", None)
+    monkeypatch.setattr(db, "_SCHEMA", None)
+    # 起動しなかったことを確かめる目印。テストの後で元へ戻してもらう登録も兼ねる
+    monkeypatch.setattr(app.state, "consumer_task", None, raising=False)
+    # setup_logging はルートロガーを書き換えるので、他のテストへ持ち越さない
+    monkeypatch.setattr("coral_chronicle.main.setup_logging", lambda: None)
+    return app, lifespan
+
+
+async def _assert_lifespan_refuses_to_start(app, lifespan) -> None:
+    """lifespan が案内付きのエラーで止まり、DB も consumer も起動していないことを確かめる。"""
+    with pytest.raises(RuntimeError, match="AIBYSS_SCHEMA_PATH"):
+        async with lifespan(app):
+            pytest.fail("スキーマが読めないのに起動した")
+
+    assert app.state.consumer_task is None
+    assert not Path(os.environ["C2_DB_PATH"]).exists()
+
+
+@pytest.mark.parametrize(
+    "schema_text",
+    [
+        pytest.param(None, id="file_missing"),
+        pytest.param("{not json", id="broken_json"),
+        pytest.param('{"type": 123}', id="invalid_schema"),
+    ],
+)
+async def test_lifespan_stops_when_schema_is_unreadable(
+    stoppable_lifespan, monkeypatch, tmp_path, schema_text
+):
+    """指定のスキーマを読めなければ、init_db の前に止まる（全件を捨てながら 200 を返さない）。"""
+    schema_file = tmp_path / "schema.json"
+    if schema_text is not None:
+        schema_file.write_text(schema_text, encoding="utf-8")
+    monkeypatch.setenv("AIBYSS_SCHEMA_PATH", str(schema_file))
+
+    await _assert_lifespan_refuses_to_start(*stoppable_lifespan)
+
+
+async def test_lifespan_stops_when_workspace_is_not_a_sibling(
+    stoppable_lifespan, monkeypatch, tmp_path
+):
+    """AIBYSS_SCHEMA_PATH がなく兄弟に aibyss-workspace もない clone でも、案内付きで止まる。"""
+    from coral_chronicle import db
+
+    monkeypatch.delenv("AIBYSS_SCHEMA_PATH", raising=False)
+    # 探索の起点を一時ディレクトリの下へ移す（parents[3] が tmp_path になる）
+    monkeypatch.setattr(db, "__file__", str(tmp_path / "repo" / "src" / "pkg" / "db.py"))
+
+    await _assert_lifespan_refuses_to_start(*stoppable_lifespan)

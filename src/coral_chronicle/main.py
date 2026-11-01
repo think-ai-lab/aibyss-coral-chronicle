@@ -26,10 +26,32 @@ from fastapi import FastAPI
 
 from .api import router
 from .bus import consume_loop
-from .db import init_db
+from .db import _get_validator, init_db
 from .log_setup import log_requests_middleware, setup_logging
 
 logger = logging.getLogger(__name__)
+
+
+def _require_readable_schema() -> None:
+    """
+    Event Envelope スキーマを読めることを確かめ、読めなければ起動を止める。
+
+    WHY: スキーマは append_event のたびに使う。読めないまま起動すると全イベントの記録に
+    失敗し続けるので、動き出す前に止めて、直し方が分かるエラーを出す。
+
+    Raises:
+        RuntimeError: スキーマが見つからない、読めない、またはスキーマとして不正。
+    """
+    try:
+        _get_validator()
+    except Exception as exc:
+        # どの理由でも直し方の案内は同じなので、例外の種類を分けない
+        raise RuntimeError(
+            "Event Envelope スキーマを読めないので C2 を起動しません。"
+            " 環境変数 AIBYSS_SCHEMA_PATH にスキーマファイルの絶対パスを設定するか、"
+            "aibyss-workspace をこのリポジトリの兄弟ディレクトリに clone してください。"
+            f" 原因: {exc}"
+        ) from exc
 
 
 @asynccontextmanager
@@ -38,6 +60,7 @@ async def lifespan(app: FastAPI):
     setup_logging()
 
     # ── 起動時 ────────────────────────────────────────────────────
+    _require_readable_schema()
     await init_db()
 
     # Redis Streams Consumer をバックグラウンドで起動する
