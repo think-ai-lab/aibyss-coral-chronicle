@@ -68,6 +68,7 @@ import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 # NOTE: env ロードは _bootstrap_env() で main() 冒頭に行う。
 # coral_chronicle 系の import は env を見た後に遅延 import する関数があるため、
@@ -388,8 +389,14 @@ def _db_file_problem(db_path: Path) -> str | None:
     Returns:
         問題の説明。問題がなければ None。
     """
+    # WHY: Path.as_uri() は UNC パスを file://server/... にするが、SQLite は localhost 以外の authority を拒むので、
+    #      ネットワーク共有の控えを開けない。authority を空にして書く（ドライブのパスは file:///C:/... になる）。
+    posix_path = db_path.as_posix()
+    if not posix_path.startswith("/"):
+        posix_path = f"/{posix_path}"
+    uri = f"file://{quote(posix_path, safe='/:')}?mode=ro"
     try:
-        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+        conn = sqlite3.connect(uri, uri=True)
         try:
             result = conn.execute("PRAGMA integrity_check").fetchone()[0]
             has_raw_events = conn.execute(

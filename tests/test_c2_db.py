@@ -1401,6 +1401,39 @@ def test_restore_removes_stale_sidecars_of_the_target(repo, restore_target, suff
     assert _event_ids(restore_target) == ["backup"]
 
 
+@pytest.mark.parametrize(
+    "folder",
+    ["日本語 の パス", "per%20cent", "ha#sh", "brack[et]", "it's"],
+    ids=["japanese_and_spaces", "percent", "hash", "brackets", "quote"],
+)
+def test_restore_from_a_path_with_special_characters(repo, restore_target, folder):
+    """--from の確認は URI で開くので、URI で特別な意味を持つ文字を含むパスでも開ける。"""
+    source = repo / folder / "backup.db"
+    source.parent.mkdir()
+    _make_db(source, "backup")
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 0
+    assert _event_ids(restore_target) == ["backup"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="管理共有を通る UNC パスは Windows だけ")
+def test_restore_from_a_unc_path(repo, restore_target):
+    """ネットワーク共有に置いた控えからも戻せる（SQLite の URI は localhost 以外の authority を拒むので、書き方に注意が要る）。"""
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+    absolute = str(source.resolve())
+    unc = Path(rf"\\localhost\{absolute[0]}$") / absolute[3:]
+    if not unc.exists():
+        pytest.skip("管理共有を使えない環境")
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(unc), "--yes"])
+
+    assert rc == 0
+    assert _event_ids(restore_target) == ["backup"]
+
+
 def test_source_check_only_reads(repo):
     """--from の確認は読み取り専用で開く。読み書きで開くと、ないファイルを作り、控えのジャーナルで控えを書き換えうる。"""
     missing = repo / "no-such-file.db"
