@@ -464,6 +464,19 @@ def test_run_dev_file_wins_over_production_values_left_in_the_shell(scene):
 
 
 @needs_pwsh
+def test_run_dev_keeps_the_shell_value_when_neither_file_has_the_line(scene):
+    """どちらのファイルにも行がなければシェルの値が効く（見出しの優先順のとおり）。読む間だけ外した値を戻す。"""
+    scene.set_lines(".env", {"C2_DB_PATH": None})
+    scene.set_lines(".env.dev", {"C2_DB_PATH": None})
+    scene.env = {"C2_DB_PATH": "./data/from-shell.db"}
+
+    done = scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert scene.recorded("C2_DB_PATH") == "./data/from-shell.db"
+
+
+@needs_pwsh
 def test_run_dev_stops_on_the_default_db_left_in_the_shell(scene):
     """どちらのファイルにも行がなければシェルの値が効くので、本番の場所なら止める。"""
     scene.set_lines(".env", {"C2_DB_PATH": None})
