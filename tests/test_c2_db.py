@@ -10,6 +10,7 @@ restore / delete は、指定の env ファイルがないとき、またはそ�
 """
 
 import os
+import shlex
 import sqlite3
 import sys
 from collections.abc import Iterator
@@ -454,3 +455,30 @@ def test_env_loaded_is_not_shown_for_empty_overlay(repo, capsys):
     assert "env loaded (base)" in err
     assert "env loaded (overlay)" not in err
     assert "warning" in err
+
+
+# ─── docstring の実行例 ───────────────────────────────────────────────
+
+
+def test_docstring_examples_are_accepted_by_argparse():
+    """docstring の実行例は、どれも argparse に受け付けられる（--env はサブコマンドの前）。
+
+    引数の組み立てを確かめるだけで、main() は呼ばないので DB には触らない。
+    """
+    prefix = "uv run python -m scripts.c2_db "
+    examples = [
+        shlex.split(line.strip().removeprefix(prefix), comments=True)
+        for line in c2_db.__doc__.splitlines()
+        if line.strip().startswith(prefix)
+    ]
+    assert examples, "docstring から実行例を取り出せていない"
+
+    parser = c2_db._build_parser()
+    rejected = []
+    for args in examples:
+        try:
+            parser.parse_args(args)
+        except SystemExit:
+            rejected.append(" ".join(args))
+
+    assert rejected == []

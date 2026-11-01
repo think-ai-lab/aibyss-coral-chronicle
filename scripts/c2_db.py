@@ -5,20 +5,20 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
 提供する CLI。reindex.py と同じ env ロード順序（.env → .env.dev overlay）で
 動き、本番/開発プロファイルを切り替えられる。
 
-使い方:
+使い方（--env はサブコマンドの前に書く。後ろに書くと argparse が拒否する）:
     # バックアップ（オンライン可、C2 起動中でも安全）
     uv run python -m scripts.c2_db backup
-    uv run python -m scripts.c2_db backup --env .env.dev
+    uv run python -m scripts.c2_db --env .env.dev backup
     uv run python -m scripts.c2_db backup --no-embeddings   # 派生データ除外
     uv run python -m scripts.c2_db backup --output ./my-backups/
 
     # リストア（要 C2 停止、上書き前に自動退避）
     uv run python -m scripts.c2_db restore --from ./data/backups/c2_20260506_143000.db
-    uv run python -m scripts.c2_db restore --env .env.dev --from ./data/backups/c2-dev_20260506_143000.db
+    uv run python -m scripts.c2_db --env .env.dev restore --from ./data/backups/c2-dev_20260506_143000.db
 
     # 削除（archive + 再初期化、append-only 思想に忠実なデフォルト）
     uv run python -m scripts.c2_db delete                       # 確認後にアーカイブ
-    uv run python -m scripts.c2_db delete --env .env.dev --yes  # 自動承認
+    uv run python -m scripts.c2_db --env .env.dev delete --yes  # 自動承認
 
     # 削除（真の DELETE 文発行、append-only 違反のため明示 opt-in）
     uv run python -m scripts.c2_db delete --hard-delete --before 2026-04-01 --dry-run
