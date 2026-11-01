@@ -1,3 +1,4 @@
+#Requires -Version 7.5
 # ──────────────────────────────────────────────────────────────
 # Coral Chronicle — dev プロファイル起動スクリプト
 # ──────────────────────────────────────────────────────────────
@@ -10,7 +11,15 @@
 #   → .env.dev > .env > プロセス環境変数 の優先度
 #     (どちらも -Override で読むので、シェルで立てた値はファイルの値に負ける)
 #
+# 【起動を止める条件】
+#   - C2_DB_PATH が未設定か空、または .env の値か既定の ./data/c2.db と同じ場所
+#   - C2_API_PORT が 8100
+#   - REDIS_STREAM_KEY が未設定か空、または aibyss:events
+#   - REDIS_CONSUMER_GROUP が cg-c2 (未設定は止めない)
+#
 # 前提:
+#   - PowerShell 7.5 以上 (pwsh)。古い版は先頭の #Requires で原因を伝えて止める
+#     (日本語の Windows の 5.1 は UTF-8 の日本語を読み違え、文字化けした構文エラーだけを出す)
 #   - Redis が起動中 (docker compose up -d redis)
 #   - .env.dev が存在する (cp .env.dev.example .env.dev)
 #   - .env は任意 (あれば base として読み込まれる)

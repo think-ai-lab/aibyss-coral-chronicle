@@ -24,6 +24,7 @@ append-only RAW store に保存し、タイムライン取得・意味検索 (se
 
 - Python 3.11 以上
 - [uv](https://github.com/astral-sh/uv) がインストール済み
+- PowerShell 7.5 以上（`pwsh`）。`scripts/run_dev.ps1`, `run_prod.ps1`, `c2-db.ps1` が使う。Windows 標準の PowerShell 5.1 で開くと、先頭の `#Requires` が版の違いを伝えて止める
 - `aibyss-workspace` が兄弟ディレクトリに clone 済み（スキーマ自動探索に使用）
 
 ```
@@ -79,6 +80,8 @@ cp .env.example .env
 .\scripts\run_prod.ps1
 ```
 
+`REDIS_STREAM_KEY` が `aibyss:events-dev` か、設定されているのに空なら、uv を呼ばずに exit 1 で止まる（正史へ書くのは C2 だけで、dev のストリームを読むと過去の発話がまとめて本番 DB へ入るので）。未設定は既定の本番へ向くので通す。
+
 ### 開発プロファイル (port 8101, c2-dev.db, aibyss:events-dev)
 
 ```powershell
@@ -86,6 +89,8 @@ cp .env.example .env
 ```
 
 > 本番と開発は並行起動可能。`.env` (base) + `.env.dev` (overlay) の 2 層構成。
+
+本番と混ざる設定なら、uv を呼ばずに exit 1 で止まる。`C2_DB_PATH` が未設定か空、または `.env` の値か既定の `./data/c2.db` と同じ場所（書き方によらず、リポのルート基準の絶対パスで比べる）のとき。`C2_API_PORT` が 8100 のとき。`REDIS_STREAM_KEY` が未設定か空、または `aibyss:events` のとき。`REDIS_CONSUMER_GROUP` が `cg-c2` のとき（未設定は読むのが dev のストリームなら害がないので止めない）。
 
 ### 手動起動 (uvicorn 直接)
 

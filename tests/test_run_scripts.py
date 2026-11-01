@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 RUN_SCRIPTS = ["run_dev.ps1", "run_prod.ps1"]
+ALL_SCRIPTS = [*RUN_SCRIPTS, "c2-db.ps1"]
 
 # コメントではなく uv を呼ぶ行。& を前に付けた呼び方も拾う
 _UV_LINE = re.compile(r"\s*(&\s*)?uv(\.exe)?\s")
@@ -26,6 +27,8 @@ _UV_LINE = re.compile(r"\s*(&\s*)?uv(\.exe)?\s")
 # WHY: Windows の subprocess は env の PATH で実行ファイルを探さないので、親のうちに絶対パスにしておく。
 _PWSH = shutil.which("pwsh")
 needs_pwsh = pytest.mark.skipif(_PWSH is None, reason="pwsh がない環境")
+# Windows に標準で入っている古い版 (5.1)。誤ってこちらで開いたときの動きを確かめる。
+_WINDOWS_POWERSHELL = shutil.which("powershell")
 
 # 起動に渡る分離の設定。親の値を子へ渡さず（渡すと env ファイルに行がない場面を作れない）、偽の uv が値を記録する。
 _RECORDED_VARS = ("C2_DB_PATH", "C2_API_PORT", "REDIS_STREAM_KEY", "REDIS_CONSUMER_GROUP")
@@ -55,7 +58,7 @@ class Scene:
         self._log = root / "uv.log"
         scripts = root / "scripts"
         scripts.mkdir(parents=True)
-        for name in RUN_SCRIPTS:
+        for name in ALL_SCRIPTS:
             shutil.copy(SCRIPTS_DIR / name, scripts / name)
         self._bin = root / "bin"
         self._bin.mkdir()
@@ -196,6 +199,48 @@ def test_header_states_the_env_priority_the_script_implements(
     assert stated_priority in header
     assert len(load_lines) == load_count, load_lines
     assert all(line.endswith(" -Override") for line in load_lines), load_lines
+
+
+# ─── PowerShell の版 ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("script", ALL_SCRIPTS)
+def test_powershell_7_5_is_required_on_the_first_line(script):
+    """1 行目で版を求める。
+
+    WHY: 日本語の Windows の PowerShell 5.1 は UTF-8 の日本語を読み違え、文字化けした構文エラーだけを出す。また、
+    REDIS_STREAM_KEY= の検査には空の値の環境変数が要る（7.4 以前は空の値を入れると環境変数ごと消える）。
+    """
+    assert _script_lines(script)[0] == "#Requires -Version 7.5"
+
+
+@pytest.mark.skipif(_WINDOWS_POWERSHELL is None, reason="Windows PowerShell がない環境")
+@pytest.mark.parametrize("script", ALL_SCRIPTS)
+def test_windows_powershell_stops_with_the_reason(scene, script):
+    """古い版で開くと、読めない構文エラーではなく版の違いとして止まり、何も起動しない。"""
+    done = subprocess.run(
+        [_WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(scene.root / "scripts" / script)],
+        capture_output=True, timeout=120, check=False, env=scene._child_env(), cwd=scene.root,
+        stdin=subprocess.DEVNULL,
+    )
+
+    # 文面は OS の言語で変わるので、エラーの識別子で確かめる。
+    assert b"ScriptRequiresUnmatchedPSVersion" in done.stdout + done.stderr
+    assert done.returncode == 1
+    assert scene.uv_calls == []
+
+
+@needs_pwsh
+def test_c2_db_comment_based_help_still_works(scene):
+    """#Requires はコメントベースヘルプより前に置くので、ヘルプが読めなくなっていないことを確かめる。"""
+    done = scene.run("c2-db.ps1", "-Detailed")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "ラッパースクリプト" in done.stdout
+    assert ".PARAMETER" not in done.stdout, "ヘルプとして解釈されず本文のまま出ていないこと"
+    assert "-NoSafetyBackup" in done.stdout
+    assert scene.uv_calls == []
 
 
 # ─── run_dev.ps1 の分離の確認 ─────────────────────────────────────────
