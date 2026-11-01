@@ -45,6 +45,12 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
     - restore / delete は C2 サービスが停止していること（ポート listening でチェック）
     - restore / delete は --env の env ファイル（既定 .env、開発は .env.dev）が存在すること。
       なければ exit 1 で止まる。backup は読むだけなので警告のみで進む
+    - --env が .env 以外の restore / delete は、そのファイルの C2_DB_PATH が本番と別の DB を
+      指して効いていること。次のどれかなら exit 1 で止まり、エラーに実際の宛先を出す:
+        - C2_DB_PATH が空か無い（空ファイル、キーなし、コメントアウト、1 行目の BOM）
+        - 読み込んだ後の宛先がその値と違う（PYTHON_DOTENV_DISABLED など）
+        - .env の値か既定の ./data/c2.db と同じパスを指す（.env の写しなど）
+      本番を触るときは --env .env を指定する
     - python-dotenv が依存に含まれていること（reindex.py と同じ）
 """
 
@@ -64,6 +70,9 @@ from pathlib import Path
 # トップレベルでは最小限の標準ライブラリだけ import する。
 
 REPO_ROOT = Path(__file__).parent.parent.resolve()
+
+# C2_DB_PATH がないときの DB。本番の既定の置き場所でもある。
+DEFAULT_DB_PATH = "./data/c2.db"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -85,7 +94,7 @@ def _is_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.5)
 
 def _resolve_db_path() -> Path:
     """env から C2_DB_PATH を解決し、相対パスならリポルート基準で絶対化する。"""
-    db_path_str = os.environ.get("C2_DB_PATH", "./data/c2.db")
+    db_path_str = os.environ.get("C2_DB_PATH", DEFAULT_DB_PATH)
     db_path = Path(db_path_str)
     if not db_path.is_absolute():
         db_path = (REPO_ROOT / db_path).resolve()
@@ -518,6 +527,83 @@ def _require_env_file(env_file: str, command: str) -> int:
     return 1
 
 
+def _comparable_db_path(db_path: str | Path) -> str:
+    """C2_DB_PATH の値を、同じ場所なら同じ文字列になる形へ直す。
+
+    WHY: 文字列のまま比べると、相対と絶対、.. を含む書き方、Windows の大文字小文字や区切り文字の
+    違いで、同じ DB を別物と見誤る。相対パスは _resolve_db_path と同じくリポルート基準で解決する。
+
+    Args:
+        db_path: C2_DB_PATH の値、または解決済みのパス。
+
+    Returns:
+        比較専用の文字列（Windows では小文字になるので、表示には使わない）。
+    """
+    return os.path.normcase(os.path.realpath(REPO_ROOT / db_path))
+
+
+def _declared_db_path(env_path: Path) -> str:
+    """env ファイル自身に書かれた C2_DB_PATH を返す。空かキーがなければ空文字を返す。
+
+    Args:
+        env_path: 読む env ファイルの絶対パス。
+    """
+    # dotenv_values は os.environ を書き換えず、PYTHON_DOTENV_DISABLED にも左右されない。
+    # 実際に効いている値（os.environ）と比べる材料にできる。
+    from dotenv import dotenv_values
+
+    return (dotenv_values(env_path).get("C2_DB_PATH") or "").strip()
+
+
+def _require_isolated_db(env_file: str, command: str) -> int:
+    """書き換え系の操作の前に、--env のファイルが本当に分離された DB を指していることを確かめる。
+
+    WHY: ファイルがあるだけでは足りない。C2_DB_PATH が空かキーがなければ .env の値か既定値のまま、
+    つまり本番 DB を指す。.env の写しや PYTHON_DOTENV_DISABLED でも同じで、dev のつもりの
+    restore / delete が本番を書き換えてしまう。--hard-delete は元に戻せない。
+    --env .env は本番を明示した操作なので確かめない。
+
+    Args:
+        env_file: --env に渡された値（既定は .env）。
+        command: 実行しようとしているサブコマンド名（メッセージ用）。
+
+    Returns:
+        終了コード（0=分離できている、または本番の明示、1=止める）。
+    """
+    env_path = _resolve_env_path(env_file)
+    base_path = (REPO_ROOT / ".env").resolve()
+    if env_path == base_path:
+        return 0
+
+    declared = _declared_db_path(env_path)
+    actual = _resolve_db_path()
+    production_paths = {_comparable_db_path(DEFAULT_DB_PATH)}
+    if base_path.is_file():
+        base_value = _declared_db_path(base_path)
+        if base_value:
+            production_paths.add(_comparable_db_path(base_value))
+
+    if not declared:
+        reason = (
+            f"{env_file} does not set C2_DB_PATH "
+            "(empty, commented out, or hidden by a BOM on the first line)."
+        )
+    elif _comparable_db_path(declared) != _comparable_db_path(actual):
+        reason = f"C2_DB_PATH from {env_file} was not applied (is PYTHON_DOTENV_DISABLED set?)."
+    elif _comparable_db_path(actual) in production_paths:
+        reason = f"{env_file} points at the production DB."
+    else:
+        return 0
+
+    print(f"[c2-db] ERROR: {reason}", file=sys.stderr)
+    print(f"[c2-db]        {command} would operate on: {actual}", file=sys.stderr)
+    print(
+        f"[c2-db]        {command} stopped. To operate on production, pass --env .env explicitly.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def _bootstrap_env(env_file: str) -> None:
     """.env (base) → 指定 env ファイル（あれば overlay）の順で読み込む。
 
@@ -567,7 +653,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".env",
         help=(
             "読み込む env ファイル（default: .env、dev なら --env .env.dev）。"
-            "restore / delete はこのファイルがなければ止まる"
+            "restore / delete はこのファイルがないか、.env 以外で本番と別の DB を"
+            "指していなければ止まる"
         ),
     )
 
@@ -663,9 +750,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    # 3. 書き換え系は env ファイルがなければ止める
+    # 3. 書き換え系は、env ファイルがないか、分離された DB を指していなければ止める
     if args.command in ("restore", "delete"):
-        rc = _require_env_file(args.env, args.command)
+        rc = _require_env_file(args.env, args.command) or _require_isolated_db(
+            args.env, args.command
+        )
         if rc != 0:
             return rc
 

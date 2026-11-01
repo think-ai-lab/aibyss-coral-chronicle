@@ -1,15 +1,18 @@
 """
-tests/test_c2_db.py — scripts/c2_db.py の env ファイル必須化のテスト
+tests/test_c2_db.py — scripts/c2_db.py の restore / delete の止まり方のテスト
 
-restore / delete は、指定の env ファイルがなければ DB に触らず exit 1 で止まる。
-ないまま進むと C2_DB_PATH が本番 DB を指したままになり、dev のつもりの操作で本番を
-上書きしてしまうので、「DB のバイト列が変わらないこと」まで確かめる。
+restore / delete は、指定の env ファイルがないとき、またはそのファイルで分離された DB を
+指せていないときは、DB に触らず exit 1 で止まる。そのまま進むと C2_DB_PATH が本番 DB を
+指したままになり、dev のつもりの操作で本番を書き換えてしまうので、「DB のバイト列が
+変わらないこと」まで確かめる。
 
 実の .env を読まないよう、REPO_ROOT を一時ディレクトリへ差し替えて流す。
 """
 
+import os
 import sqlite3
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -22,13 +25,14 @@ from scripts import c2_db  # noqa: E402
 
 
 def _make_db(path: Path, event_id: str) -> None:
-    """raw_events に 1 行だけ持つ小さな SQLite DB を作る。"""
+    """raw_events に 1 行だけ持つ小さな SQLite DB を作る（--hard-delete が触る embeddings も置く）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     try:
         conn.execute(
             "CREATE TABLE raw_events (event_id TEXT, ts TEXT, type TEXT, stream_id TEXT)"
         )
+        conn.execute("CREATE TABLE embeddings (event_id TEXT)")
         conn.execute(
             "INSERT INTO raw_events VALUES (?, '2026-01-01', 'tts.done', 's')", (event_id,)
         )
@@ -52,18 +56,17 @@ def _write_env(path: Path, db_path: Path) -> None:
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch) -> Path:
+def repo(tmp_path, monkeypatch) -> Iterator[Path]:
     """一時ディレクトリをリポルートに見立て、本番 DB とそれを指す .env を置く。
 
     運用と同じ形にしてあるので、確認が抜けるとテストの操作がこの「本番 DB」を書き換える。
 
-    Returns:
+    Yields:
         見立てたリポルート。本番 DB は data/c2.db（C2_DB_PATH の既定値と同じ場所）。
     """
     monkeypatch.setattr(c2_db, "REPO_ROOT", tmp_path)
     # C2 が動いているかの確認はソケットに触るので、止まっている扱いに固定する
     monkeypatch.setattr(c2_db, "_is_port_listening", lambda *_args, **_kwargs: False)
-    # main() の load_dotenv は os.environ を直接書く。delenv で控えておくとテスト後に元へ戻る
     monkeypatch.delenv("C2_DB_PATH")
     # 読むのは一時ディレクトリの env だけなので、読み込みの無効化を外して実際と同じ経路を通す
     monkeypatch.delenv("PYTHON_DOTENV_DISABLED", raising=False)
@@ -71,7 +74,43 @@ def repo(tmp_path, monkeypatch) -> Path:
     prod_db = tmp_path / "data" / "c2.db"
     _make_db(prod_db, "prod")
     _write_env(tmp_path / ".env", prod_db)
-    return tmp_path
+
+    # main() の load_dotenv は os.environ を直接書く。env に何が書いてあっても次のテストへ
+    # 残らないよう丸ごと戻す（BOM 付きのキーのように、名前を前もって挙げられないものもある）
+    saved_environ = dict(os.environ)
+    yield tmp_path
+    os.environ.clear()
+    os.environ.update(saved_environ)
+
+
+# 確認を通す 3 つの書き換え操作。_run_operation の引数
+OPERATIONS = [
+    pytest.param("restore", id="restore"),
+    pytest.param("archive", id="delete_archive"),
+    pytest.param("hard_delete", id="delete_hard"),
+]
+
+# 操作が通ったとき、宛先の DB の raw_events に残る event_id
+ROWS_AFTER_OPERATION = {"restore": ["backup"], "archive": [], "hard_delete": []}
+
+
+def _run_operation(repo: Path, env_arg: str, operation: str) -> int:
+    """--env env_arg で書き換え操作を流し、終了コードを返す。
+
+    Args:
+        repo: 見立てたリポルート。
+        env_arg: --env に渡す値。
+        operation: "restore" / "archive"（delete の既定） / "hard_delete"（delete --hard-delete）。
+    """
+    if operation == "restore":
+        backup = repo / "backup.db"
+        _make_db(backup, "backup")
+        command = ["restore", "--from", str(backup), "--yes"]
+    elif operation == "archive":
+        command = ["delete", "--yes"]
+    else:
+        command = ["delete", "--hard-delete", "--yes"]
+    return c2_db.main(["--env", env_arg, *command])
 
 
 @pytest.mark.parametrize("env_is_absolute", [False, True], ids=["relative", "absolute"])
@@ -166,3 +205,212 @@ def test_backup_runs_without_env_file(repo, capsys):
     assert rc == 0
     assert len(list(output_dir.glob("c2_*.db"))) == 1
     assert "warning" in capsys.readouterr().err
+
+
+# ─── env ファイルはあるが、分離された DB を指せていないとき ─────────────
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize(
+    "dev_env",
+    [
+        pytest.param("", id="empty_file"),
+        pytest.param("C2_TEST_OTHER_KEY=1\n", id="no_key"),
+        pytest.param("# C2_DB_PATH=./data/c2-dev.db\n", id="commented_out"),
+        pytest.param("C2_DB_PATH=\n", id="empty_value"),
+        pytest.param("C2_DB_PATH\n", id="no_equals"),
+        # python-dotenv は BOM をキーの一部として読むので、1 行目のキーは効かない
+        pytest.param("﻿C2_DB_PATH=./data/c2-dev.db\n", id="bom_on_first_line"),
+    ],
+)
+def test_operation_stops_when_env_file_does_not_set_db_path(repo, capsys, dev_env, operation):
+    """ファイルがあっても C2_DB_PATH が効かなければ、本番 DB に触らず止まる。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    (repo / ".env.dev").write_text(dev_env, encoding="utf-8")
+
+    rc = _run_operation(repo, ".env.dev", operation)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+    assert not (repo / "data" / "backups").exists()
+    err = capsys.readouterr().err
+    assert str(c2_db._resolve_db_path()) in err, "実際の宛先を出す"
+    assert "--env .env" in err, "本番を触るときの指定を案内する"
+
+
+def test_error_names_the_production_db_it_would_have_hit(repo, capsys):
+    """キーがないときのエラーには、実際に書き換えていたはずの本番 DB のパスが出る。"""
+    (repo / ".env.dev").write_text("C2_TEST_OTHER_KEY=1\n", encoding="utf-8")
+
+    _run_operation(repo, ".env.dev", "archive")
+
+    assert str(repo / "data" / "c2.db") in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_operation_stops_when_env_file_is_a_copy_of_base(repo, operation):
+    """.env の写しは本番 DB を指しているので止まる。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    (repo / ".env.dev").write_bytes((repo / ".env").read_bytes())
+
+    rc = _run_operation(repo, ".env.dev", operation)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+    assert not (repo / "data" / "backups").exists()
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_operation_stops_when_dotenv_is_disabled(repo, monkeypatch, operation):
+    """PYTHON_DOTENV_DISABLED で読まれなければ、正しい .env.dev でも宛先は既定の本番 DB なので止まる。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    _write_env(repo / ".env.dev", dev_db)
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+
+    rc = _run_operation(repo, ".env.dev", operation)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+    assert _event_ids(dev_db) == ["dev"]
+    assert not (repo / "data" / "backups").exists()
+
+
+def test_operation_stops_when_env_file_points_at_default_db(repo):
+    """.env が別の値でも、既定の ./data/c2.db は本番の置き場所なので止まる。"""
+    default_db = repo / "data" / "c2.db"
+    before = default_db.read_bytes()
+    prod_db = repo / "data" / "prod.db"
+    _make_db(prod_db, "prod")
+    _write_env(repo / ".env", prod_db)
+    (repo / ".env.dev").write_text("C2_DB_PATH=./data/c2.db\n", encoding="utf-8")
+
+    rc = _run_operation(repo, ".env.dev", "archive")
+
+    assert rc == 1
+    assert default_db.read_bytes() == before
+
+
+def test_operation_stops_at_default_db_even_without_base_env(repo):
+    """.env がなくても、既定の ./data/c2.db を指す .env.dev は止まる。"""
+    default_db = repo / "data" / "c2.db"
+    before = default_db.read_bytes()
+    (repo / ".env").unlink()
+    (repo / ".env.dev").write_text("C2_DB_PATH=./data/c2.db\n", encoding="utf-8")
+
+    rc = _run_operation(repo, ".env.dev", "archive")
+
+    assert rc == 1
+    assert default_db.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("base_value", "dev_value"),
+    [
+        pytest.param("./data/prod.db", "{repo}/data/prod.db", id="relative_and_absolute"),
+        pytest.param("{repo}/data/prod.db", "./data/prod.db", id="absolute_and_relative"),
+        pytest.param("./data/prod.db", "data/sub/../prod.db", id="dotdot"),
+        pytest.param("./data/prod.db", "./data/./prod.db", id="dot"),
+    ],
+)
+def test_same_db_spelled_differently_still_stops(repo, base_value, dev_value):
+    """相対と絶対、.. を含む書き方の違いでは、本番 DB を別物と見誤らない。"""
+    prod_db = repo / "data" / "prod.db"
+    _make_db(prod_db, "prod")
+    before = prod_db.read_bytes()
+    root = repo.as_posix()
+    (repo / ".env").write_text(f"C2_DB_PATH={base_value.format(repo=root)}\n", encoding="utf-8")
+    (repo / ".env.dev").write_text(f"C2_DB_PATH={dev_value.format(repo=root)}\n", encoding="utf-8")
+
+    rc = _run_operation(repo, ".env.dev", "archive")
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="大文字小文字と区切り文字を区別しないのは Windows だけ")
+@pytest.mark.parametrize(
+    "dev_value",
+    [
+        pytest.param("./DATA/PROD.DB", id="upper_case"),
+        pytest.param(r".\data\prod.db", id="backslash"),
+    ],
+)
+def test_same_db_spelled_differently_on_windows_still_stops(repo, dev_value):
+    """Windows の大文字小文字と区切り文字の違いでも、本番 DB を別物と見誤らない。"""
+    prod_db = repo / "data" / "prod.db"
+    _make_db(prod_db, "prod")
+    before = prod_db.read_bytes()
+    (repo / ".env").write_text("C2_DB_PATH=./data/prod.db\n", encoding="utf-8")
+    (repo / ".env.dev").write_text(f"C2_DB_PATH={dev_value}\n", encoding="utf-8")
+
+    rc = _run_operation(repo, ".env.dev", "archive")
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+
+
+# ─── 分離された DB を指しているとき、本番を明示したとき ──────────────────
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_operation_passes_with_isolated_env_file(repo, operation):
+    """.env.dev が別の DB を指していれば通り、その DB だけが変わる。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    _write_env(repo / ".env.dev", dev_db)
+
+    rc = _run_operation(repo, ".env.dev", operation)
+
+    assert rc == 0
+    assert _event_ids(dev_db) == ROWS_AFTER_OPERATION[operation]
+    assert prod_db.read_bytes() == before
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_operation_passes_with_explicit_base_env(repo, operation):
+    """--env .env は本番を明示した操作なので止めない。"""
+    prod_db = repo / "data" / "c2.db"
+
+    rc = _run_operation(repo, ".env", operation)
+
+    assert rc == 0
+    assert _event_ids(prod_db) == ROWS_AFTER_OPERATION[operation]
+
+
+def test_operation_passes_with_copy_of_example_env_file(repo):
+    """.env.dev.example をそのまま写した .env.dev で通る（案内している手順が止まらないこと）。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    (repo / ".env.dev").write_bytes((REPO_ROOT / ".env.dev.example").read_bytes())
+
+    rc = _run_operation(repo, ".env.dev", "hard_delete")
+
+    assert rc == 0
+    assert _event_ids(dev_db) == []
+    assert prod_db.read_bytes() == before
+
+
+def test_operation_passes_when_bom_is_on_a_comment_line(repo):
+    """BOM があっても 1 行目がコメントならキーは読めるので、止める理由がない。"""
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    (repo / ".env.dev").write_text(
+        "﻿# dev profile\nC2_DB_PATH=./data/c2-dev.db\n", encoding="utf-8"
+    )
+
+    rc = _run_operation(repo, ".env.dev", "hard_delete")
+
+    assert rc == 0
+    assert _event_ids(dev_db) == []
+    assert prod_db.read_bytes() == before
