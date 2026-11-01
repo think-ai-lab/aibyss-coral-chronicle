@@ -1,21 +1,137 @@
 """
-tests/test_run_scripts.py — scripts/run_dev.ps1 と run_prod.ps1 の起動行のテスト
+tests/test_run_scripts.py — scripts/run_dev.ps1 と run_prod.ps1 のテスト
 
-PowerShell で流さず、文字列として確かめる。流すと実の env ファイルを読んで C2 が起動してしまうので。
+起動前の分離の確認は、スクリプトの写しを一時ディレクトリへ置き、uv を呼び出しの記録だけの偽物に替えて、
+PowerShell で最後まで流して確かめる。読む env ファイルも作業ディレクトリも写しの中に閉じるので、
+実の env ファイルは読まず、C2 も起動しない。流さなくても分かる約束（起動行やコメント）は文字列で確かめる。
 """
 
 import itertools
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 
-SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 RUN_SCRIPTS = ["run_dev.ps1", "run_prod.ps1"]
 
 # コメントではなく uv を呼ぶ行。& を前に付けた呼び方も拾う
 _UV_LINE = re.compile(r"\s*(&\s*)?uv(\.exe)?\s")
+
+# WHY: Windows の subprocess は env の PATH で実行ファイルを探さないので、親のうちに絶対パスにしておく。
+_PWSH = shutil.which("pwsh")
+needs_pwsh = pytest.mark.skipif(_PWSH is None, reason="pwsh がない環境")
+
+# 起動に渡る分離の設定。親の値を子へ渡さず（渡すと env ファイルに行がない場面を作れない）、偽の uv が値を記録する。
+_RECORDED_VARS = ("C2_DB_PATH", "C2_API_PORT", "REDIS_STREAM_KEY", "REDIS_CONSUMER_GROUP")
+
+_UV_CMD = (
+    "@echo off\n"
+    + '>>"%UV_STUB_LOG%" echo ARGS %*\n'
+    + "".join(f'>>"%UV_STUB_LOG%" echo {name}=%{name}%\n' for name in _RECORDED_VARS)
+)
+_UV_SH = (
+    "#!/bin/sh\n"
+    + 'echo "ARGS $*" >> "$UV_STUB_LOG"\n'
+    + "".join(f'echo "{name}=${name}" >> "$UV_STUB_LOG"\n' for name in _RECORDED_VARS)
+)
+
+
+class Scene:
+    """スクリプトの写し、偽の uv、雛形どおりの .env と .env.dev を置いた一時ディレクトリ。
+
+    スクリプトの $RepoRoot は自分の場所から決まるので、写しを流すと読むのはこの中の env ファイルだけになる。
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        # 起動するシェルに残っている値（前の実行の残りなど）
+        self.env: dict[str, str] = {}
+        self._log = root / "uv.log"
+        scripts = root / "scripts"
+        scripts.mkdir(parents=True)
+        for name in RUN_SCRIPTS:
+            shutil.copy(SCRIPTS_DIR / name, scripts / name)
+        self._bin = root / "bin"
+        self._bin.mkdir()
+        if os.name == "nt":
+            (self._bin / "uv.cmd").write_text(_UV_CMD, encoding="ascii", newline="\r\n")
+        else:
+            stub = self._bin / "uv"
+            stub.write_text(_UV_SH, encoding="ascii")
+            stub.chmod(0o755)
+        shutil.copy(REPO_ROOT / ".env.example", root / ".env")
+        shutil.copy(REPO_ROOT / ".env.dev.example", root / ".env.dev")
+
+    def set_lines(self, env_file: str, values: dict[str, str | None]) -> None:
+        """env ファイルの行を差し替える。None はその行を消す。値の {root} は写しのルートに置き換える。"""
+        path = self.root / env_file
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for key, value in values.items():
+            lines = [line for line in lines if not re.match(rf"\s*{key}\s*=", line)]
+            if value is not None:
+                lines.append(f"{key}={value.format(root=self.root.as_posix())}")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _child_env(self) -> dict[str, str]:
+        """子の環境を返す。
+
+        WHY: PATH を偽の uv とシステムのコマンドだけにする。本物の uv が先に見つかると、依存の同期や C2 の起動が走ってしまう。
+        """
+        system = str(Path(os.environ["SystemRoot"]) / "System32") if os.name == "nt" else "/usr/bin:/bin"
+        inherited = {name: value for name, value in os.environ.items() if name not in _RECORDED_VARS}
+        return {
+            **inherited,
+            "PATH": f"{self._bin}{os.pathsep}{system}",
+            "UV_STUB_LOG": str(self._log),
+            **self.env,
+        }
+
+    def run(self, script: str, *args: str) -> subprocess.CompletedProcess:
+        """スクリプトを流す。日本語の出力を読むため、出力の文字コードを UTF-8 へ揃えて -Command で呼ぶ。"""
+        command = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            f"& '{self.root / 'scripts' / script}' {' '.join(args)}; exit $LASTEXITCODE"
+        )
+        return subprocess.run(
+            [_PWSH, "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            env=self._child_env(), cwd=self.root, stdin=subprocess.DEVNULL,
+        )
+
+    @property
+    def uv_lines(self) -> list[str]:
+        """偽の uv が記録した行。"""
+        return self._log.read_text(encoding="ascii").splitlines() if self._log.exists() else []
+
+    @property
+    def uv_calls(self) -> list[str]:
+        """偽の uv に渡った引数。"""
+        return [line.removeprefix("ARGS ").strip() for line in self.uv_lines if line.startswith("ARGS ")]
+
+    def recorded(self, name: str) -> str:
+        """最後の uv の呼び出しに渡った環境変数の値を返す。"""
+        prefix = f"{name}="
+        return [line.removeprefix(prefix).strip() for line in self.uv_lines if line.startswith(prefix)][-1]
+
+
+@pytest.fixture
+def scene(tmp_path) -> Scene:
+    """雛形どおりで起動まで届く場面を返す。テストは env ファイルの行やシェルの値を変えてから run を呼ぶ。"""
+    return Scene(tmp_path / "repo")
+
+
+def _assert_stopped_before_uv(scene: Scene, done: subprocess.CompletedProcess, reason: str) -> None:
+    """exit 1 で止まり、uv を呼ばず、理由を出していることを確かめる。"""
+    output = done.stdout + done.stderr
+    assert done.returncode == 1, output
+    assert scene.uv_calls == [], output
+    assert reason in output, output
 
 
 def _script_lines(script: str) -> list[str]:
@@ -80,3 +196,70 @@ def test_header_states_the_env_priority_the_script_implements(
     assert stated_priority in header
     assert len(load_lines) == load_count, load_lines
     assert all(line.endswith(" -Override") for line in load_lines), load_lines
+
+
+# ─── run_prod.ps1 の分離の確認 ────────────────────────────────────────
+
+
+@needs_pwsh
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        pytest.param("aibyss:events-dev", "dev ストリーム", id="dev_stream"),
+        pytest.param("", "空です", id="empty"),
+        pytest.param('"  "', "空です", id="blank"),
+    ],
+)
+def test_run_prod_stops_on_a_stream_that_is_not_production(scene, value, reason):
+    """dev のストリームは過去の発話が丸ごと本番 DB へ入り、空の名前はどこからも届かないので、起動しない。"""
+    scene.set_lines(".env", {"REDIS_STREAM_KEY": value})
+
+    done = scene.run("run_prod.ps1")
+
+    _assert_stopped_before_uv(scene, done, reason)
+
+
+@needs_pwsh
+def test_run_prod_stops_on_a_dev_stream_left_in_the_shell(scene):
+    """.env に行がなければシェルの値が効く。run_dev の後の同じシェルで、本番 DB へ dev の発話を入れない。"""
+    scene.set_lines(".env", {"REDIS_STREAM_KEY": None})
+    scene.env = {"REDIS_STREAM_KEY": "aibyss:events-dev"}
+
+    done = scene.run("run_prod.ps1")
+
+    _assert_stopped_before_uv(scene, done, "dev ストリーム")
+
+
+@needs_pwsh
+def test_run_prod_starts_with_the_template(scene):
+    """雛形どおりの .env は uv まで届く（案内している手順が止まらないこと）。"""
+    done = scene.run("run_prod.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(scene.uv_calls) == 1
+    assert scene.uv_calls[0].startswith("run --frozen uvicorn coral_chronicle.main:app")
+    assert scene.recorded("REDIS_STREAM_KEY") == "aibyss:events"
+    assert scene.recorded("C2_DB_PATH") == "./data/c2.db"
+
+
+@needs_pwsh
+def test_run_prod_starts_without_a_stream_line(scene):
+    """行がないのは正しい設定。C2 の既定は本番のストリームなので、.env を最小にした利用者を止めない。"""
+    scene.set_lines(".env", {"REDIS_STREAM_KEY": None})
+
+    done = scene.run("run_prod.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(scene.uv_calls) == 1
+    assert scene.recorded("REDIS_STREAM_KEY") == ""
+
+
+@needs_pwsh
+def test_run_prod_file_wins_over_a_dev_stream_left_in_the_shell(scene):
+    """.env に行があれば、シェルに残った dev の値はファイルの値に負けるので止めない。"""
+    scene.env = {"REDIS_STREAM_KEY": "aibyss:events-dev"}
+
+    done = scene.run("run_prod.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert scene.recorded("REDIS_STREAM_KEY") == "aibyss:events"
