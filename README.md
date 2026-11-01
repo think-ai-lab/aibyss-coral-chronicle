@@ -12,7 +12,7 @@ append-only RAW store に保存し、タイムライン取得・意味検索 (se
 > - Sprint Axis B: `/retrieve` (LIKE 検索) + `/retrieve/recent` (時系列リコール) 実装済み
 > - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み（モデル切替 .env 対応・ログ改善）
 > - `/health`: consumer が記録を続けているかを返す稼働確認を実装済み
-> - テスト: **142 passed**
+> - テスト: **217 passed**
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[V2 = aibyss-nautilus-v2](https://github.com/think-ai-lab/aibyss-nautilus-v2)（HUD）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
@@ -58,7 +58,7 @@ cp .env.example .env
 |------|--------|------|
 | `C2_DB_PATH` | `./data/c2.db` | SQLite ファイルのパス |
 | `C2_API_PORT` | `8100` | REST API リッスンポート |
-| `AIBYSS_SCHEMA_PATH` | *(自動探索)* | スキーマファイルの絶対パス（省略で兄弟 workspace を探索） |
+| `AIBYSS_SCHEMA_PATH` | *(自動探索)* | スキーマファイルの絶対パス（省略で兄弟 workspace を探索）。読めなければ C2 は起動時に止まる |
 | `REDIS_URL` | `redis://127.0.0.1:6379` | Redis 接続 URL（空文字にすると Consumer 無効化） |
 | `REDIS_STREAM_KEY` | `aibyss:events` | 購読する Redis Stream キー |
 | `REDIS_CONSUMER_GROUP` | `cg-c2` | Consumer Group 名 |
@@ -99,6 +99,8 @@ INFO  coral_chronicle.db: Embedding 設定: model=voyage-4-large dim=1024
 INFO  coral_chronicle.main: Bus consumer タスク起動
 INFO  coral_chronicle.main: Embedding Deriver タスク起動
 ```
+
+スキーマを読めない C2 は、DB を開く前に止まる（読めないまま動くと全イベントの記録に失敗し続けるので）。`Event Envelope スキーマを読めないので C2 を起動しません` と出たら、`AIBYSS_SCHEMA_PATH` にスキーマファイルの絶対パスを設定するか、`aibyss-workspace` を兄弟ディレクトリに clone する。
 
 ---
 
@@ -152,7 +154,9 @@ Response 200:
 
 ### GET /health (稼働確認)
 
-歴史書が記録を続けているかを返す。ポートが listen しているかだけでは判定にならない（consumer のタスクが落ちても API は応答を続ける）ので、consumer タスクの生死と、最後に `XREADGROUP` が成功してからの経過秒数で判定する。新着なしの空応答（約 2 秒ごと）も成功に数えるので、発話がない間も `ok` のままになる。
+歴史書が記録を続けているかを返す。ポートが listen しているかだけでは判定にならない（consumer のタスクが落ちても API は応答を続ける）ので、consumer タスクの生死、最後に `XREADGROUP` が成功してからの経過秒数、`append_event` の連続失敗で判定する。新着なしの空応答（約 2 秒ごと）も成功に数えるので、発話がない間も `ok` のままになる。
+
+どの状態でも、読むストリーム名を `stream` で返す。同じポートに別のモードの C2 が残っていても 200 だけでは見分けられないので、起動確認では `stream` が期待どおりかも比べる。接続元やパスは返さない。
 
 ```powershell
 curl.exe -i http://127.0.0.1:8100/health   # 開発プロファイルは 8101
@@ -160,17 +164,19 @@ curl.exe -i http://127.0.0.1:8100/health   # 開発プロファイルは 8101
 
 | 状態 | HTTP | 本文の例 |
 |------|------|------|
-| `REDIS_URL` が空（consumer を動かさない構成） | 200 | `{"status":"disabled"}` |
-| タスクが生きていて、最後の読み取り成功から 10 秒以内 | 200 | `{"status":"ok","last_read_age_sec":0.842}` |
-| タスクが終了している、または起動していない | 503 | `{"status":"degraded","reason":"consumer_stopped","last_read_age_sec":12.31}` |
-| タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない | 503 | `{"status":"degraded","reason":"consumer_stale","last_read_age_sec":null}` |
+| `REDIS_URL` が空（consumer を動かさない構成） | 200 | `{"status":"disabled","stream":"aibyss:events"}` |
+| タスクが生きていて、最後の読み取り成功から 10 秒以内で、`append_event` が失敗し続けていない | 200 | `{"status":"ok","stream":"aibyss:events","last_read_age_sec":0.842}` |
+| タスクが終了している、または起動していない | 503 | `{"status":"degraded","stream":"aibyss:events","reason":"consumer_stopped","last_read_age_sec":12.31}` |
+| タスクは生きているが、読み取りの成功が 10 秒より古い、またはまだ一度もない | 503 | `{"status":"degraded","stream":"aibyss:events","reason":"consumer_stale","last_read_age_sec":null}` |
+| 読めているが、`append_event` が 3 回続けて失敗した | 503 | `{"status":"degraded","stream":"aibyss:events","reason":"append_failing","last_read_age_sec":0.842}` |
 
-`last_read_age_sec` は小数の秒数で、まだ一度も読めていなければ `null`。
+`last_read_age_sec` は小数の秒数で、まだ一度も読めていなければ `null`。`reason` が複数当てはまるときは `consumer_stopped` > `consumer_stale` > `append_failing` の順で返す（consumer が止まっていれば、書き込みを直しても記録は再開しないので）。
 
 **503 のとき**:
 
 - **`consumer_stale`**: タスクは動いているが読めていない。Redis が動いているかを確かめる（`aibyss-workspace` で `docker compose ps redis`）。Redis が戻れば再起動なしで 200 に戻るが、Redis のデータごと消えて Consumer Group がなくなったときは C2 の再起動が要る。
 - **`consumer_stopped`**: タスクが終了していて、自動では戻らない。C2 のログで原因を確かめ、Redis を起動してから C2 を再起動する。Redis がない状態で C2 を起動したときもここに入る。
+- **`append_failing`**: 読めているのに正史へ書けていない。C2 のログの `append_event 失敗` で原因（DB が読み取り専用、ディスク不足、別プロセスのロックなど）を確かめて取り除く。**次の `append_event` が返るまで 503 のまま残る**ので、原因を取り除いても新着が来なければ戻らない。スキーマ不正のイベントは 1 件の問題なので数えない。失敗した分は ack 済みで自動では読み直されない（Redis のストリームには残っている）。
 
 > 起動直後は、最初の読み取りが返るまで（新着がなければ約 2 秒）`consumer_stale` になる。起動確認に使うときは 1 回の 503 で失敗と決めず、数秒リトライする。
 
@@ -213,25 +219,58 @@ uv run python -m scripts.reindex
 
 ---
 
+## DB のバックアップ・リストア・削除 (c2_db)
+
+入口は `scripts/c2-db.ps1` で、実体は `scripts/c2_db.py`。モードの既定は dev で、本番 DB を触るときは `prod` を指定する。
+
+```powershell
+.\scripts\c2-db.ps1 backup prod                     # 本番 DB のスナップショット (C2 起動中でも安全)
+.\scripts\c2-db.ps1 restore dev -From <backup.db>   # 復元 (要 C2 停止、上書き前に自動退避)
+.\scripts\c2-db.ps1 delete dev                      # アーカイブして再初期化 (要 C2 停止)
+```
+
+Python を直接流すときは、`--env` をサブコマンドの前に書く（後ろに書くと argparse が拒否する）。
+
+```bash
+uv run python -m scripts.c2_db --env .env.dev delete --yes
+```
+
+### restore / delete が止まるとき
+
+dev のつもりの操作で本番を書き換えないよう、次のどれかなら DB に触らず exit 1 で止まる。エラーには実際の宛先が出る。
+
+| 止まる条件 | よくある原因 |
+|------|------|
+| `--env` のファイルがない | `.env.dev` をまだ作っていない（`cp .env.dev.example .env.dev`） |
+| `--env` が `.env` 以外で、そのファイルの `C2_DB_PATH` が空か無い | 空のファイル、キーなし、コメントアウト、1 行目が `C2_DB_PATH` の BOM 付きファイル |
+| `--env` が `.env` 以外で、読み込んだ後の宛先がその値と違う | `PYTHON_DOTENV_DISABLED` が立っている |
+| `--env` が `.env` 以外で、その値が `.env` の値か既定の `./data/c2.db` と同じパスを指す | `.env` の写し（相対と絶対、大文字小文字の違いは同じパスとして比べる） |
+| C2 が動いている（ポートが listen している） | 先に `aibyss-workspace/scripts/aibyss.ps1 stop` で止める |
+
+本番を触るときは `--env .env`（`c2-db.ps1` なら `prod`）を指定する。このときは `C2_DB_PATH` の確認はしない。`backup` は読むだけなので止めない（env ファイルがなくても警告のみ）。
+
+---
+
 ## テスト
 
 ```bash
 uv run pytest -v
-# 142 passed (2026-11-01 時点)
+# 217 passed (2026-11-01 時点)
 ```
 
 テスト内訳:
 
 | ファイル | テスト数 | 内容 |
 |---------|-------:|------|
-| test_api.py | 39 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback + /health) |
-| test_bus.py | 15 | Redis Consumer + embedding enqueue hook + 読み取り成功の時刻 |
-| test_c2_db.py | 8 | c2_db CLI (env ファイルがないときの restore / delete の停止) |
+| test_api.py | 51 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback + /health) + 起動時のスキーマ確認 |
+| test_bus.py | 22 | Redis Consumer + embedding enqueue hook + 読み取り成功の時刻 + append_event の連続失敗 |
+| test_c2_db.py | 58 | c2_db CLI (restore / delete の止まり方、env loaded の表示、docstring の例) |
 | test_db.py | 29 | SQLite 操作 + embeddings + semantic 検索 + dim 動的解決 |
 | test_embedder.py | 16 | Deriver queue + batch 処理 + JSON 抽出 |
 | test_embedder_client.py | 16 | Voyage API httpx ラッパー |
 | test_log_setup.py | 13 | ログ設定 |
 | test_reindex.py | 6 | reindex CLI (skip/force/since/JSON 抽出) |
+| test_run_scripts.py | 6 | run スクリプトの uv の行、--frozen と env の優先順のコメント |
 
 ---
 
@@ -264,7 +303,7 @@ aibyss-coral-chronicle/
     conftest.py
     test_db.py / test_api.py / test_bus.py
     test_embedder.py / test_embedder_client.py
-    test_reindex.py / test_log_setup.py / test_c2_db.py
+    test_reindex.py / test_log_setup.py / test_c2_db.py / test_run_scripts.py
 ```
 
 ---
