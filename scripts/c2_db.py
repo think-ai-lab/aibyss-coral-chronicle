@@ -295,9 +295,15 @@ def cmd_restore(args: argparse.Namespace) -> int:
     """バックアップから DB を復元する。
 
     安全装置:
-      1. C2 サービス起動中なら拒否（ポート listening でチェック）
-      2. 既存 DB が存在する場合、上書き前に自動退避（--no-safety-backup で無効化）
-      3. リストア後に PRAGMA integrity_check を実行
+      1. 宛先に触る前に --from を確かめる（宛先そのものでないこと、読み取り専用で開いて壊れていないこと）
+      2. C2 サービス起動中なら拒否（ポート listening でチェック）
+      3. 確認プロンプト（--yes で飛ばせる）
+      4. 宛先の隣の一時ファイルへ写し、PRAGMA integrity_check で確かめる。途中で失敗しても宛先は元のまま
+      5. 既存 DB が存在する場合、置き換える前に自動退避（--no-safety-backup で無効化）
+      6. os.replace で一度に置き換える
+
+    Returns:
+        終了コード（0=完了か確認で中止、1=失敗か停止。1 のとき宛先は元のまま）。
     """
     src_path = Path(args.source).resolve()
     if not src_path.exists():
@@ -309,21 +315,25 @@ def cmd_restore(args: argparse.Namespace) -> int:
     dst_path = _resolve_db_path()
     port = _resolve_port()
 
-    # 1. サービス停止チェック
+    # 1. --from の確認
+    # WHY: 宛先を消してから読むと、使えない控えを渡したときに宛先が 0 バイトで残り、起動すると空の DB へ追記が始まる。
+    #      宛先そのものを渡すと、写しが終わらないまま固まる。
+    if _comparable_db_path(src_path) == _comparable_db_path(dst_path):
+        print(f"[c2-db] ERROR: --from is the same file as the target: {dst_path}", file=sys.stderr)
+        print("[c2-db]        Pass a file from data/backups/. Nothing was changed.", file=sys.stderr)
+        return 1
+    problem = _db_file_problem(src_path)
+    if problem is not None:
+        print(f"[c2-db] ERROR: Cannot restore from {src_path}: {problem}", file=sys.stderr)
+        print("[c2-db]        Nothing was changed.", file=sys.stderr)
+        return 1
+
+    # 2. サービス停止チェック
     rc = _safety_check_service_stopped(port)
     if rc != 0:
         return rc
 
-    # 2. 既存 DB の自動退避
-    if dst_path.exists() and not args.no_safety_backup:
-        safety_dir = REPO_ROOT / "data" / "backups"
-        safety_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safety_path = safety_dir / f"{dst_path.stem}_pre_restore_{timestamp}.db"
-        print(f"[c2-db] Pre-restore safety backup: {safety_path}")
-        _online_copy(dst_path, safety_path)
-
-    # 確認プロンプト
+    # 3. 確認プロンプト
     if not args.yes:
         print(f"[c2-db] CONFIRM: Restore {src_path}")
         print(f"[c2-db]          → {dst_path}")
@@ -332,27 +342,95 @@ def cmd_restore(args: argparse.Namespace) -> int:
             print("[c2-db] CANCELLED")
             return 0
 
-    # 3. リストア（既存 DB を削除してから上書き）
-    if dst_path.exists():
-        dst_path.unlink()
-    _delete_db_sidecars(dst_path)
-
-    _online_copy(src_path, dst_path)
-
-    # 4. 整合性チェック
-    conn = sqlite3.connect(str(dst_path))
+    # 4. 一時ファイルへ写して確かめる
+    # WHY: 名前を .db で終えて、中断で残っても data/*.db の .gitignore に入るようにする。
+    tmp_path = dst_path.with_name(f"{dst_path.stem}.restoring.db")
     try:
-        cur = conn.cursor()
-        cur.execute("PRAGMA integrity_check")
-        result = cur.fetchone()[0]
-        if result != "ok":
-            print(f"[c2-db] ERROR: Integrity check failed: {result}", file=sys.stderr)
+        tmp_path.unlink(missing_ok=True)  # 前回の中断の残り
+        _online_copy(src_path, tmp_path)
+        problem = _db_file_problem(tmp_path)
+        if problem is not None:
+            print(f"[c2-db] ERROR: The restored copy is broken: {problem}", file=sys.stderr)
+            print(f"[c2-db]        {dst_path} was left as it was.", file=sys.stderr)
             return 1
         print("[c2-db] integrity_check: ok")
+
+        # 5. 既存 DB の自動退避
+        if dst_path.exists() and not args.no_safety_backup:
+            rc = _safety_backup_before_restore(dst_path)
+            if rc != 0:
+                return rc
+
+        # 6. 置き換え（古いジャーナルを新しい DB の隣に残さない）
+        _delete_db_sidecars(dst_path)
+        os.replace(tmp_path, dst_path)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"[c2-db] ERROR: Restore failed: {exc}", file=sys.stderr)
+        print(f"[c2-db]        {dst_path} was left as it was.", file=sys.stderr)
+        return 1
     finally:
-        conn.close()
+        tmp_path.unlink(missing_ok=True)
+        _delete_db_sidecars(tmp_path)
 
     print(f"[c2-db] OK: restored {src_path} → {dst_path} ({_format_size(dst_path)})")
+    return 0
+
+
+def _db_file_problem(db_path: Path) -> str | None:
+    """DB ファイルが復元に使えるかを読み取り専用で確かめ、問題があれば説明を返す。
+
+    WHY: 読み取り専用で開くので、確かめるだけで控えのファイルを変えない。init_db で作った実物の DB は
+    sqlite-vec の仮想テーブルを持つが、拡張を読み込まなくても integrity_check は ok を返す。
+
+    Args:
+        db_path: 確かめるファイル。
+
+    Returns:
+        問題の説明。問題がなければ None。
+    """
+    try:
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+        try:
+            result = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            has_raw_events = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_events'"
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return str(exc)
+    if result != "ok":
+        return f"integrity_check failed: {result}"
+    if has_raw_events is None:
+        return "it has no raw_events table"
+    return None
+
+
+def _safety_backup_before_restore(dst_path: Path) -> int:
+    """置き換える前の宛先を data/backups/ へ退避する。
+
+    Args:
+        dst_path: 復元の宛先の DB。
+
+    Returns:
+        終了コード（0=退避した、1=退避できない）。
+    """
+    safety_dir = REPO_ROOT / "data" / "backups"
+    safety_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safety_path = safety_dir / f"{dst_path.stem}_pre_restore_{timestamp}.db"
+    print(f"[c2-db] Pre-restore safety backup: {safety_path}")
+    try:
+        _online_copy(dst_path, safety_path)
+    except sqlite3.Error as exc:
+        # 作りかけの退避を、使える退避と見誤らないように消す
+        safety_path.unlink(missing_ok=True)
+        print(f"[c2-db] ERROR: Could not back up the current DB first: {exc}", file=sys.stderr)
+        print(
+            "[c2-db]        If it is broken and you accept losing it, retry with --no-safety-backup.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 

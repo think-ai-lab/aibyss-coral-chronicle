@@ -247,8 +247,11 @@ dev のつもりの操作で本番を書き換えず、本番のつもりの操�
 | restore / delete | `--env` が `.env` 以外で、その値が `.env` の値か既定の `./data/c2.db` と同じパスを指す | `.env` の写し（相対と絶対、Windows の大文字小文字の違いは同じパスとして比べる） |
 | 全部 | `--env` が `.env` で、宛先かポートが `.env` のとおり（行がなければ `./data/c2.db` と 8100）でない | `run_dev.ps1` を流した同じシェルに `C2_DB_PATH` と `C2_API_PORT` が残っている。シェルの値は `.env` に勝つので、`Remove-Item Env:C2_DB_PATH, Env:C2_API_PORT` で外して流し直す |
 | restore / delete | C2 が動いている（ポートが listen している） | 先に `aibyss-workspace/scripts/aibyss.ps1 stop` で止める |
+| restore | `--from` が宛先そのもの、DB でない、壊れている、`raw_events` がない | `data/backups/` の書き忘れ、途中までしか写せていない控え |
 
 本番を触るときは `--env .env`（`c2-db.ps1` なら `prod`）を指定する。別の DB を触るときは、シェルに `C2_DB_PATH` を立てるのではなく、`--env` に別のファイルを渡す。`backup` は env ファイルがなくても警告のみで進む（読むだけなので）。
+
+`restore` は宛先の隣の一時ファイルへ写して確かめてから置き換えるので、途中で失敗しても宛先は元のまま残る。宛先が壊れていて退避を取れないときは、`--no-safety-backup` を付けて戻す。
 
 `delete --hard-delete` は退避を作らず、戻せない。フィルタなしの全削除は `--yes` でも `DELETE ALL` の入力を求める（`--yes` が飛ばすのはフィルタつきの確認だけ。`--dry-run` は任意）。`--dry-run`, `--before`, `--stream-id`, `--type` は `--hard-delete` でしか効かないので、`--hard-delete` のない `delete` に付けると exit 2 で拒否する（書き忘れたまま全部をアーカイブしない）。
 

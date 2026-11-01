@@ -975,6 +975,252 @@ def test_plain_backup_of_a_real_db_keeps_everything(repo, real_dev_db):
     assert _rows_by_table(files[0]) == _rows_by_table(real_dev_db)
 
 
+# ─── restore の --from の確認と置き換え ─────────────────────────────────
+
+
+@pytest.fixture
+def restore_target(repo) -> Path:
+    """.env.dev が指す、復元の宛先の dev DB を返す。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    _write_env(repo / ".env.dev", dev_db)
+    return dev_db
+
+
+def _assert_target_untouched(repo: Path, target: Path, before: bytes) -> None:
+    """宛先のバイト列が変わらず、退避も一時ファイルも増えていないことを確かめる。"""
+    assert target.read_bytes() == before
+    assert not (repo / "data" / "backups").exists()
+    assert sorted(path.name for path in target.parent.iterdir()) == sorted(["c2.db", target.name])
+
+
+def _source_not_a_db(path: Path) -> None:
+    path.write_bytes(b"this is not a sqlite database, just some text\n" * 200)
+
+
+def _source_empty_file(path: Path) -> None:
+    path.write_bytes(b"")
+
+
+def _source_cut_after_header(path: Path) -> None:
+    _make_real_db(path, [("b1", "stream-a")])
+    path.write_bytes(path.read_bytes()[:100])
+
+
+def _source_cut_in_half(path: Path) -> None:
+    _make_real_db(path, [("b1", "stream-a")])
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2])
+
+
+def _source_without_raw_events(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE something_else (x)")
+    conn.commit()
+    conn.close()
+
+
+BAD_SOURCES = [
+    pytest.param(_source_not_a_db, id="not_a_db"),
+    pytest.param(_source_empty_file, id="empty_file"),
+    pytest.param(_source_cut_after_header, id="cut_after_header"),
+    pytest.param(_source_cut_in_half, id="cut_in_half"),
+    pytest.param(_source_without_raw_events, id="no_raw_events"),
+]
+
+
+@pytest.mark.parametrize("safety_args", [[], ["--no-safety-backup"]], ids=["with_safety", "no_safety"])
+@pytest.mark.parametrize("make_source", BAD_SOURCES)
+def test_restore_from_a_bad_file_stops_before_touching_the_target(repo, restore_target, capsys, make_source, safety_args):
+    """壊れた控えを渡しても宛先を消さない。
+
+    WHY: restore は復旧の操作なので、途中までしか写せていない控えを渡す場面に意味がある。宛先を消してから読むと、
+    宛先が 0 バイトで残り、起動すると空の DB へ追記が始まる。--no-safety-backup では元に戻せない。
+    """
+    before = restore_target.read_bytes()
+    source = repo / "bad.db"
+    make_source(source)
+    source_before = source.read_bytes()
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), *safety_args, "--yes"])
+
+    assert rc == 1
+    _assert_target_untouched(repo, restore_target, before)
+    assert source.read_bytes() == source_before, "控えは読むだけ"
+    assert str(source) in capsys.readouterr().err
+
+
+def test_restore_from_a_directory_stops(repo, restore_target):
+    """ディレクトリは DB として開けないので止まる。"""
+    before = restore_target.read_bytes()
+    source = repo / "a_directory"
+    source.mkdir()
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 1
+    _assert_target_untouched(repo, restore_target, before)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["data/c2-dev.db", "./data/../data/c2-dev.db", "{repo}/data/c2-dev.db"],
+    ids=["relative", "dotdot", "absolute"],
+)
+def test_restore_from_the_target_itself_stops(repo, restore_target, monkeypatch, capsys, spelling):
+    """宛先そのものを --from に渡すと止まる。
+
+    WHY: 消してから同じファイルへ写そうとすると、写しが終わらないまま宛先は 0 バイトになる。
+    固まったときにテストまで固まらないよう、写しは呼ばれたら失敗にする。
+    """
+    before = restore_target.read_bytes()
+
+    def must_not_copy(*_args) -> None:
+        raise AssertionError("宛先に触る前に止まるはず")
+
+    monkeypatch.setattr(c2_db, "_online_copy", must_not_copy)
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", spelling.format(repo=repo.as_posix()), "--yes"])
+
+    assert rc == 1
+    _assert_target_untouched(repo, restore_target, before)
+    assert "same file" in capsys.readouterr().err
+
+
+def test_restore_checks_the_source_before_asking(repo, restore_target, monkeypatch):
+    """使えない控えなら、確認を求める前に止まる（確認に答えてから失敗させない）。"""
+    before = restore_target.read_bytes()
+    source = repo / "bad.db"
+    _source_not_a_db(source)
+
+    def must_not_ask(_prompt: str = "") -> str:
+        raise AssertionError("確認の前に止まるはず")
+
+    monkeypatch.setattr("builtins.input", must_not_ask)
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source)])
+
+    assert rc == 1
+    _assert_target_untouched(repo, restore_target, before)
+
+
+def test_restore_of_a_real_db_replaces_the_target_and_keeps_a_safety_backup(repo, restore_target, capsys):
+    """実物の形の DB を復元でき、元の DB は退避に残り、一時ファイルは残らない。"""
+    source = repo / "backup.db"
+    _make_real_db(source, [("b1", "stream-a")])
+    source_before = source.read_bytes()
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 0
+    assert _rows_by_table(restore_target) == {"raw_events": ["b1"], "embeddings": ["b1"], "raw_events_vec": ["b1"]}
+    assert source.read_bytes() == source_before
+    safety = list((repo / "data" / "backups").glob("c2-dev_pre_restore_*.db"))
+    assert len(safety) == 1
+    assert _event_ids(safety[0]) == ["dev"]
+    assert sorted(path.name for path in restore_target.parent.iterdir()) == ["backups", "c2-dev.db", "c2.db"]
+    assert "integrity_check: ok" in capsys.readouterr().out
+
+
+def test_restore_into_a_place_without_a_db_needs_no_safety_backup(repo):
+    """宛先に DB がなければ退避は作らず、そのまま置く。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    _write_env(repo / ".env.dev", dev_db)
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 0
+    assert _event_ids(dev_db) == ["backup"]
+    assert not (repo / "data" / "backups").exists()
+
+
+def test_cancelled_restore_changes_nothing(repo, restore_target, monkeypatch):
+    """確認で断ると、宛先は変わらず、退避も増えない。"""
+    before = restore_target.read_bytes()
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "no")
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source)])
+
+    assert rc == 0
+    _assert_target_untouched(repo, restore_target, before)
+
+
+def test_restore_keeps_the_target_when_copying_fails(repo, restore_target, monkeypatch, capsys):
+    """写しの途中で失敗しても、宛先は元のまま。退避も一時ファイルも残らない。"""
+    before = restore_target.read_bytes()
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+
+    def disk_full(_src: Path, dst: Path) -> None:
+        dst.write_bytes(b"partial")
+        raise sqlite3.OperationalError("simulated: disk is full")
+
+    monkeypatch.setattr(c2_db, "_online_copy", disk_full)
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 1
+    _assert_target_untouched(repo, restore_target, before)
+    assert "simulated: disk is full" in capsys.readouterr().err
+
+
+def test_restore_keeps_the_target_when_the_copy_is_broken(repo, restore_target, monkeypatch):
+    """写した一時ファイルの確認で落ちたら置き換えない。"""
+    before = restore_target.read_bytes()
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+    real_check = c2_db._db_file_problem
+
+    def broken_copy(path: Path) -> str | None:
+        return "simulated: broken copy" if path != source else real_check(path)
+
+    monkeypatch.setattr(c2_db, "_db_file_problem", broken_copy)
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 1
+    _assert_target_untouched(repo, restore_target, before)
+
+
+def test_restore_over_a_broken_target_needs_no_safety_backup_to_proceed(repo, capsys):
+    """宛先が壊れていると退避を取れない。止めて、--no-safety-backup を案内し、指定すれば戻せる。"""
+    dev_db = repo / "data" / "c2-dev.db"
+    dev_db.write_bytes(b"this is not a sqlite database\n" * 200)
+    before = dev_db.read_bytes()
+    _write_env(repo / ".env.dev", dev_db)
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--yes"])
+
+    assert rc == 1
+    assert dev_db.read_bytes() == before
+    assert list((repo / "data" / "backups").iterdir()) == [], "作りかけの退避を残さない"
+    assert "--no-safety-backup" in capsys.readouterr().err
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--no-safety-backup", "--yes"])
+
+    assert rc == 0
+    assert _event_ids(dev_db) == ["backup"]
+
+
+def test_restore_removes_stale_sidecars_of_the_target(repo, restore_target):
+    """古いジャーナルが新しい DB の隣に残ると、次に開いたときの不整合の元になる。"""
+    (restore_target.parent / f"{restore_target.name}-journal").write_bytes(b"stale")
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--no-safety-backup", "--yes"])
+
+    assert rc == 0
+    assert _event_ids(restore_target) == ["backup"]
+    assert not (restore_target.parent / f"{restore_target.name}-journal").exists()
+
+
 # ─── 作業ディレクトリによらないこと ───────────────────────────────────
 
 

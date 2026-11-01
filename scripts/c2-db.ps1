@@ -31,6 +31,7 @@
 .PARAMETER From
     restore サブコマンド用。バックアップファイルパス（必須）。
     リポルートからの相対パス、または絶対パスのいずれも可。
+    宛先そのもの、DB でないファイル、壊れたファイル、raw_events のない DB なら、宛先に触らず exit 1 で止まる。
 
 .PARAMETER NoSafetyBackup
     restore サブコマンド用。上書き前の自動退避をスキップ（危険、推奨しない）。
