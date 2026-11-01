@@ -13,6 +13,7 @@ import asyncio
 import os
 import shlex
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -568,6 +569,71 @@ def test_dotenv_disabled_with_base_env_stops_when_the_file_says_otherwise(repo, 
     assert rc == 1
     assert default_db.read_bytes() == before
     assert _event_ids(prod_db) == ["prod"]
+
+
+# ─── C2 が動いているとき ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("operation", OPERATIONS)
+@pytest.mark.parametrize(("env_arg", "port"), [(".env.dev", 18101), (".env", 18100)], ids=["dev", "prod"])
+def test_operation_stops_while_c2_is_listening(repo, monkeypatch, capsys, env_arg, port, operation):
+    """その env ファイルのポートで C2 が動いていれば、DB を変えず、退避も作らずに止まる。
+
+    WHY: 動いている C2 の DB を置き換えると、C2 は消えたファイルへ書き続ける。listen するのはそのポートだけに
+    するので、別のポートを見る退行でも赤くなる。
+    """
+    prod_db = repo / "data" / "c2.db"
+    dev_db = repo / "data" / "c2-dev.db"
+    _make_db(dev_db, "dev")
+    (repo / ".env").write_text(f"C2_DB_PATH={prod_db.as_posix()}\nC2_API_PORT=18100\n", encoding="utf-8")
+    (repo / ".env.dev").write_text(f"C2_DB_PATH={dev_db.as_posix()}\nC2_API_PORT=18101\n", encoding="utf-8")
+    prod_before = prod_db.read_bytes()
+    dev_before = dev_db.read_bytes()
+    monkeypatch.setattr(c2_db, "_is_port_listening", lambda checked, *_args, **_kwargs: checked == port)
+
+    rc = _run_operation(repo, env_arg, operation)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == prod_before
+    assert dev_db.read_bytes() == dev_before
+    assert not (repo / "data" / "backups").exists()
+    assert f"port {port}" in capsys.readouterr().err
+
+
+def test_backup_runs_while_c2_is_listening(repo, monkeypatch):
+    """backup はオンラインの API なので、C2 が動いていても止めない（読むだけなので）。"""
+    monkeypatch.setattr(c2_db, "_is_port_listening", lambda *_args, **_kwargs: True)
+
+    rc = _run_operation(repo, ".env", "backup")
+
+    assert rc == 0
+
+
+# ─── 同じファイルの別名 ──────────────────────────────────────────────
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="mklink /J は Windows だけ（権限なしで作れる）")
+@pytest.mark.parametrize("operation", OPERATIONS)
+def test_junction_to_the_production_directory_still_stops(repo, operation):
+    """ジャンクションを通る絶対パスで本番 DB を指しても、別物と見誤らない。
+
+    WHY: 相対パスで書くと、realpath を abspath へ替える退行は別の分岐（値が効いていない）で止まるので検知できない。
+    """
+    prod_db = repo / "data" / "c2.db"
+    before = prod_db.read_bytes()
+    link = repo / "data-link"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(repo / "data")], check=True, capture_output=True)
+    try:
+        _write_env(repo / ".env.dev", link / "c2.db")
+
+        rc = _run_operation(repo, ".env.dev", operation)
+    finally:
+        # 先に消す。ジャンクションのまま一時ディレクトリの掃除に任せると、先の中身まで辿りかねない
+        os.rmdir(link)
+
+    assert rc == 1
+    assert prod_db.read_bytes() == before
+    assert not (repo / "data" / "backups").exists()
 
 
 # ─── 分離された DB を指しているとき、本番を明示したとき ──────────────────
