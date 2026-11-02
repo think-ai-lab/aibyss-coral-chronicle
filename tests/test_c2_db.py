@@ -1384,6 +1384,31 @@ def test_restore_keeps_the_target_when_copying_fails(repo, restore_target, monke
     assert "simulated: disk is full" in capsys.readouterr().err
 
 
+def test_restore_temporary_file_is_covered_by_the_ignore_rule(repo, restore_target, monkeypatch):
+    """一時ファイルの名前は .db で終わる。中断で残っても .gitignore の data/*.db に入る。
+
+    WHY: 中身は発話の入った DB の写しで、リポは公開する。名前が .gitignore から外れると、中断の後の commit で一緒に入りうる。
+    """
+    source = repo / "backup.db"
+    _make_db(source, "backup")
+    written: list[Path] = []
+    real_copy = c2_db._online_copy
+
+    def recording_copy(src: Path, dst: Path) -> None:
+        written.append(dst)
+        real_copy(src, dst)
+
+    monkeypatch.setattr(c2_db, "_online_copy", recording_copy)
+
+    rc = c2_db.main(["--env", ".env.dev", "restore", "--from", str(source), "--no-safety-backup", "--yes"])
+
+    assert rc == 0
+    assert len(written) == 1
+    assert written[0].parent == restore_target.parent, "data/ の中に置く"
+    assert written[0].suffix == ".db"
+    assert "data/*.db" in (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+
 def test_restore_keeps_the_target_when_the_copy_is_broken(repo, restore_target, monkeypatch):
     """写した一時ファイルの確認で落ちたら置き換えない。"""
     before = _data_snapshot(repo)
