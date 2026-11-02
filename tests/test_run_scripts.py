@@ -270,6 +270,22 @@ def test_run_script_reaches_uv_from_a_path_with_brackets(bracket_scene, script):
 
 
 @needs_pwsh
+def test_run_dev_reads_the_base_env_file_from_a_path_with_brackets(bracket_scene):
+    """[ ] を含む場所でも .env を読む。
+
+    WHY: .env は任意なので、ワイルドカードと読んで「ない」と判定しても止まらない。共通の設定と本番 DB の場所が黙って
+    抜けたまま起動する。雛形の .env.dev は分離の値を全部書いているので、それだけでは気づけない。
+    """
+    bracket_scene.set_lines(".env", {"REDIS_CONSUMER_GROUP": "cg-only-in-base"})
+    bracket_scene.set_lines(".env.dev", {"REDIS_CONSUMER_GROUP": None})
+
+    done = bracket_scene.run("run_dev.ps1")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert bracket_scene.recorded("REDIS_CONSUMER_GROUP") == "cg-only-in-base"
+
+
+@needs_pwsh
 def test_run_script_stops_when_the_env_file_is_missing_from_a_path_with_brackets(bracket_scene):
     """[ ] を含むパスでも、ファイルの有無を正しく判定する。"""
     (bracket_scene.root / ".env.dev").unlink()
