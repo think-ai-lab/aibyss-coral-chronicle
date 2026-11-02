@@ -1197,12 +1197,33 @@ def _source_without_raw_events(path: Path) -> None:
     conn.close()
 
 
+def _source_with_a_broken_index(path: Path) -> None:
+    """開けて raw_events もあるのに、integrity_check が ok を返さない DB を作る（索引のページの件数を 0 にする）。
+
+    WHY: ファイルの途中が壊れた控えは、例外にならず integrity_check の結果にだけ現れる。切り詰めたファイルは開く時点で
+    例外になるので、結果を見ない実装でも緑になる。
+    """
+    _make_real_db(path, [("b1", "stream-a")])
+    conn = sqlite3.connect(path)
+    try:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        root_page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'idx_type'").fetchone()[0]
+    finally:
+        conn.close()
+    data = bytearray(path.read_bytes())
+    # ページの見出しの 3 から 4 バイト目がセルの数（SQLite のファイル形式）。
+    offset = page_size * (root_page - 1)
+    data[offset + 3:offset + 5] = b"\x00\x00"
+    path.write_bytes(bytes(data))
+
+
 BAD_SOURCES = [
     pytest.param(_source_not_a_db, id="not_a_db"),
     pytest.param(_source_empty_file, id="empty_file"),
     pytest.param(_source_cut_after_header, id="cut_after_header"),
     pytest.param(_source_cut_in_half, id="cut_in_half"),
     pytest.param(_source_without_raw_events, id="no_raw_events"),
+    pytest.param(_source_with_a_broken_index, id="broken_index"),
 ]
 
 
