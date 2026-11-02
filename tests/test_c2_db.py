@@ -533,6 +533,24 @@ def test_port_is_compared_with_the_value_in_base_env(repo, monkeypatch):
     assert _event_ids(prod_db) == ["prod"]
 
 
+@pytest.mark.parametrize("operation", ALL_OPERATIONS)
+def test_empty_port_in_base_env_is_read_as_the_default(repo, monkeypatch, operation):
+    """.env の C2_API_PORT= は既定の 8100 と読む。run スクリプトも同じ読み方なので、この行のある本番でも使える。
+
+    WHY: 空の値をそのまま読むと、.env のとおりなのに「シェルに残った値」と言って止まり、案内どおり変数を外しても
+    直らない。整数へ読み替える処理も空の値で落ちる。
+    """
+    prod_db = repo / "data" / "c2.db"
+    (repo / ".env").write_text(f"C2_DB_PATH={prod_db.as_posix()}\nC2_API_PORT=\n", encoding="utf-8")
+    checked: list[int] = []
+    monkeypatch.setattr(c2_db, "_is_port_listening", lambda port, *_args, **_kwargs: checked.append(port) or False)
+
+    rc = _run_operation(repo, ".env", operation)
+
+    assert rc == 0
+    assert checked == ([] if operation == "backup" else [8100]), "止まっているかは既定のポートで確かめる"
+
+
 @pytest.mark.parametrize("operation", OPERATIONS)
 def test_base_env_passes_when_values_left_in_the_shell_are_the_same(repo, monkeypatch, operation):
     """run_prod の後の同じシェルでは、書き方が違っても同じ場所とポートなので止めない。"""
