@@ -12,7 +12,7 @@ append-only RAW store に保存し、タイムライン取得・意味検索 (se
 > - Sprint Axis B: `/retrieve` (LIKE 検索) + `/retrieve/recent` (時系列リコール) 実装済み
 > - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み（モデル切替 .env 対応・ログ改善）
 > - `/health`: consumer が記録を続けているかを返す稼働確認を実装済み
-> - テスト: **379 passed**
+> - テスト: **389 passed**
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[V2 = aibyss-nautilus-v2](https://github.com/think-ai-lab/aibyss-nautilus-v2)（HUD）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
@@ -268,7 +268,7 @@ dev のつもりの操作で本番を書き換えず、本番のつもりの操�
 
 ```bash
 uv run pytest -v
-# 379 passed (2026-11-02 時点)
+# 389 passed (2026-11-02 時点)
 ```
 
 `test_run_scripts.py` はスクリプトの写しを `pwsh` で流す（一時ディレクトリの中で、uv は呼び出しを記録するだけの偽物なので、実の env ファイルは読まず C2 も起動しない）。このぶん全体で 1 分弱かかる。`pwsh` がなければその場面は skip する。
@@ -279,13 +279,13 @@ uv run pytest -v
 |---------|-------:|------|
 | test_api.py | 58 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback + /health) + 起動時のスキーマと書き込みの確認 |
 | test_bus.py | 23 | Redis Consumer + embedding enqueue hook + consumer が進んだ時刻 + append_event の連続失敗 |
-| test_c2_db.py | 163 | c2_db CLI (backup / restore / delete の止まり方、実物の形の DB、`--from` の確認、C2 が動いているとき、同じファイルの別名、env loaded の表示、docstring の例) |
+| test_c2_db.py | 170 | c2_db CLI (backup / restore / delete の止まり方、実物の形の DB、`--from` の確認、C2 が動いているとき、同じファイルの別名、env loaded の表示、docstring の例) |
 | test_db.py | 29 | SQLite 操作 + embeddings + semantic 検索 + dim 動的解決 |
 | test_embedder.py | 16 | Deriver queue + batch 処理 + JSON 抽出 |
 | test_embedder_client.py | 16 | Voyage API httpx ラッパー |
 | test_log_setup.py | 13 | ログ設定 |
 | test_reindex.py | 6 | reindex CLI (skip/force/since/JSON 抽出) |
-| test_run_scripts.py | 55 | run スクリプトの分離の確認 (写しを偽の uv で流す)、uv の行、--frozen と env の優先順のコメント、PowerShell の版、`[ ]` を含むパス |
+| test_run_scripts.py | 58 | run スクリプトの分離の確認 (写しを偽の uv で流す)、uv の行、--frozen と env の優先順のコメント、PowerShell の版、`[ ]` を含むパス |
 
 ---
 
