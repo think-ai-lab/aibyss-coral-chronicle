@@ -97,8 +97,11 @@ class Scene:
             **self.env,
         }
 
-    def run(self, script: str, *args: str) -> subprocess.CompletedProcess:
-        """スクリプトを流す。日本語の出力を読むため、出力の文字コードを UTF-8 へ揃えて -Command で呼ぶ。"""
+    def run(self, script: str, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        """スクリプトを流す。日本語の出力を読むため、出力の文字コードを UTF-8 へ揃えて -Command で呼ぶ。
+
+        cwd を渡すと、そこを作業ディレクトリにして起動する（既定は写しのルート）。
+        """
         command = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
             f"& '{self.root / 'scripts' / script}' {' '.join(args)}; exit $LASTEXITCODE"
@@ -106,7 +109,7 @@ class Scene:
         return subprocess.run(
             [_PWSH, "-NoProfile", "-NonInteractive", "-Command", command],
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
-            env=self._child_env(), cwd=self.root, stdin=subprocess.DEVNULL,
+            env=self._child_env(), cwd=cwd or self.root, stdin=subprocess.DEVNULL,
         )
 
     @property
@@ -393,6 +396,31 @@ def test_run_dev_starts_without_a_group_line(scene):
     assert done.returncode == 0, done.stdout + done.stderr
     assert scene.recorded("REDIS_STREAM_KEY") == "aibyss:events-dev"
     assert scene.recorded("REDIS_CONSUMER_GROUP") == ""
+
+
+@needs_pwsh
+@pytest.mark.parametrize(
+    ("base", "dev"),
+    [
+        pytest.param({"C2_DB_PATH": "./data/prod.db"}, {"C2_DB_PATH": "./data/c2.db"}, id="default_db"),
+        pytest.param({"C2_DB_PATH": "./data/prod.db"}, {"C2_DB_PATH": "./data/prod.db"}, id="base_value"),
+    ],
+)
+def test_run_dev_compares_db_paths_from_the_repo_root_wherever_it_is_started(scene, tmp_path, base, dev):
+    """別の作業ディレクトリから起動しても、相対パスはリポのルートから解決して比べる。
+
+    WHY: aibyss start の窓は、start を流した場所を作業ディレクトリにして run_dev.ps1 を開く。Set-Location は .NET の
+    現在のディレクトリを変えないので、基準を渡さない GetFullPath は起動元から解決する。C2 は同じ値をリポのルートから
+    解決するので、比較だけがずれて本番 DB を見逃し、dev の発話が追記のみの正史へ入る。
+    """
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    scene.set_lines(".env", base)
+    scene.set_lines(".env.dev", dev)
+
+    done = scene.run("run_dev.ps1", cwd=elsewhere)
+
+    _assert_stopped_before_uv(scene, done, "C2_DB_PATH が本番 DB")
 
 
 @needs_pwsh
