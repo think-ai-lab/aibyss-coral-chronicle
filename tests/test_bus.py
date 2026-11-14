@@ -16,10 +16,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 
-# P3 の修正の前の挙動を記録する印。修正の commit で外す。
-# WHY: 先にテストを commit して、直す前は赤（落ちる）ことを記録に残す。strict なので、直る前に通れば印の外し忘れとして赤になる。
-_BEFORE_P3_FIX = pytest.mark.xfail(strict=True, reason="P3 の C2 の修正の前（旧コードは失敗を ack し、consumer 名に PID を入れる）")
-
 # ─── フィクスチャ ────────────────────────────────────────────────
 
 @pytest.fixture
@@ -423,6 +419,7 @@ async def _run_consume_loop(monkeypatch, read_results: list) -> None:
 
     fake_client = AsyncMock()
     fake_client.xreadgroup = AsyncMock(side_effect=read_results)
+    fake_client.xautoclaim = AsyncMock(return_value=[b"0-0", [], []])
 
     # conftest は REDIS_URL を空にして consumer を止めているので、ここだけ有効にする。
     # from_url を差し替えるので接続はしない。
@@ -462,10 +459,11 @@ async def test_consume_loop_records_time_after_each_processed_message(monkeypatc
     monkeypatch.setattr(bus, "_last_progress_at", None)
     ages_at_start: list[float | None] = []
 
-    async def slow_process(*_args) -> None:
+    async def slow_process(*_args, **_kwargs) -> bool:
         nonlocal now
         ages_at_start.append(bus.consumer_progress_age_sec())
         now += 8.0
+        return True
 
     messages = [(f"{index}-0".encode(), {b"event": b"{}"}) for index in range(3)]
     with patch.object(bus, "_process_message", new=slow_process):
@@ -569,7 +567,6 @@ async def test_append_failing_clears_when_a_new_event_is_written(
     assert bus.append_failing() is False
 
 
-@_BEFORE_P3_FIX
 async def test_duplicate_does_not_end_the_failure_run(
     fake_redis_client, valid_event, no_append_failures
 ):
@@ -646,7 +643,6 @@ async def test_append_failing_ignores_undecodable_messages(
     assert bus.append_failing() is False
 
 
-@_BEFORE_P3_FIX
 async def test_failed_append_is_not_acked(fake_redis_client, valid_event, no_append_failures):
     """保存に失敗した分は ack しない（G-5）。PEL に残し、直ってから読み直して保存する。
 
@@ -657,7 +653,6 @@ async def test_failed_append_is_not_acked(fake_redis_client, valid_event, no_app
     fake_redis_client.xack.assert_not_awaited()
 
 
-@_BEFORE_P3_FIX
 @pytest.mark.parametrize(
     "raw",
     [
@@ -684,7 +679,6 @@ async def test_non_object_json_is_acked_without_stopping_the_consumer(fake_redis
     assert bus.append_failing() is False
 
 
-@_BEFORE_P3_FIX
 def test_default_consumer_name_is_the_same_after_a_restart(monkeypatch):
     """既定の consumer 名にプロセス ID を入れない。
 
@@ -699,7 +693,6 @@ def test_default_consumer_name_is_the_same_after_a_restart(monkeypatch):
     assert bus._consumer_name() == f"c2-{socket.gethostname()}"
 
 
-@_BEFORE_P3_FIX
 async def test_consumer_pins_the_protocol_and_the_timeouts(monkeypatch):
     """Redis への接続は RESP2 と、接続と読み書きの上限を明示する。
 

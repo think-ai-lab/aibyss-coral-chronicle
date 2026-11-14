@@ -12,7 +12,8 @@ append-only RAW store に保存し、タイムライン取得・意味検索 (se
 > - Sprint Axis B: `/retrieve` (LIKE 検索) + `/retrieve/recent` (時系列リコール) 実装済み
 > - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み（モデル切替 .env 対応・ログ改善）
 > - `/health`: consumer が記録を続けているかを返す稼働確認を実装済み
-> - テスト: **389 passed**
+> - `bus`: Redis の切断や group の消失から自動で戻り、保存に失敗した分は ack せずに読み直す（P3）
+> - テスト: **406 件**（うち実の Redis を使う統合テスト 10 件は、`REDIS_TEST_URL` がないと skip）
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[V2 = aibyss-nautilus-v2](https://github.com/think-ai-lab/aibyss-nautilus-v2)（HUD）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
@@ -181,9 +182,9 @@ curl.exe -i http://127.0.0.1:8100/health   # 開発プロファイルは 8101
 
 **503 のとき**:
 
-- **`consumer_stale`**: タスクは動いているが読めていない。Redis が動いているかを確かめる（`aibyss-workspace` で `docker compose ps redis`）。Redis が戻れば再起動なしで 200 に戻るが、Redis のデータごと消えて Consumer Group がなくなったときは C2 の再起動が要る。読み取りだけでなく 1 件の処理の完了でも鮮度は進むので、DB のロックで処理が長引いても、1 件が 10 秒を超えない限りここには入らない。
-- **`consumer_stopped`**: タスクが終了していて、自動では戻らない。C2 のログで原因を確かめ、Redis を起動してから C2 を再起動する。Redis がない状態で C2 を起動したときもここに入る。
-- **`append_failing`**: 読めているのに正史へ書けていない。C2 のログの `append_event 失敗` で原因（DB が読み取り専用、ディスク不足、別プロセスのロックなど）を確かめて取り除く。**consumer が次に処理したイベントの `append_event` が返るまで 503 のまま残る**（`POST /events` は数えない）ので、原因を取り除いても新着が来なければ戻らない。**原因を取り除いたら C2 を再起動する**。L2 の起動確認（検索に使う設定）とスモークは 503 の間は発話を流さないので、L2 の確認で止まっているときはこれが出口になる。連続失敗の数はプロセスの中にしかないので、原因が残ったまま再起動しても、起動の確認で止まらない形（ロックなど）では次の 3 件までは 200 に見える（読み取り専用の DB は起動の確認で止まる）。スキーマ不正のイベントは 1 件の問題なので数えない。失敗した分は ack 済みで自動では読み直されない（Redis のストリームには残っている）。
+- **`consumer_stale`**: タスクは動いているが読めていない。Redis が動いているかを確かめる（`aibyss-workspace` で `docker compose ps redis`）。consumer は Redis の切断やタイムアウトでは終わらず、待ってからつなぎ直すので、Redis が戻れば再起動なしで 200 に戻る。Redis のデータごと Consumer Group が消えていたときも、作り直して先頭から読み直す（保存済みの分は重複として片付く）。Redis がない状態で C2 を起動したときもここで待ち、Redis が来れば追いつく。読み取りだけでなく 1 件の処理の完了でも鮮度は進み、保存の再試行の待ちも最長 5 秒なので、DB の失敗の最中にここへ入ることはない。
+- **`consumer_stopped`**: タスクが想定外の例外で終わっていて、自動では戻らない。C2 のログの critical の行（`Bus consumer が例外で止まりました`）で原因を確かめ、C2 を再起動する。
+- **`append_failing`**: 読めているのに正史へ書けていない。C2 のログの `append_event 失敗` で原因（DB が読み取り専用、ディスク不足、別プロセスのロックなど）を確かめて取り除く。保存に失敗した分は ack せずに残し、待ってから同じ 1 件を読み直すので、**原因を取り除けば C2 を再起動しなくても続きから追いつき、200 に戻る**（失敗の間に届いた分は Redis に未配信のまま残り、順番も入れ替わらない）。新しいイベントを書けたときだけ 503 が消え、重複は書ける証明にならないので数えない。同じ 1 件だけが 5 回失敗し、DB には書けるときは、その 1 件の問題とみなして隔離し（`隔離:` のエラーログを出して ack する。元のメッセージは Redis のストリームに残る）、後ろを進める。L2 の起動確認（検索に使う設定）とスモークは 503 の間は発話を流さない。スキーマ不正のイベントは 1 件の問題なので数えない。
 
 > 起動直後は、最初の読み取りが返るまで（新着がなければ約 2 秒）`consumer_stale` になる。起動確認に使うときは 1 回の 503 で失敗と決めず、数秒リトライする。
 
@@ -268,7 +269,18 @@ dev のつもりの操作で本番を書き換えず、本番のつもりの操�
 
 ```bash
 uv run pytest -v
-# 389 passed (2026-11-02 時点)
+# 396 passed, 10 skipped (2026-11-14 時点。skip は redis-test を使う統合テスト)
+```
+
+統合テスト（`tests/test_bus_integration.py`）は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）でだけ流れる。aibyss-workspace の `scripts/check-all.ps1` は、起動から片付けまでを自動で行う。手で流すときは次のとおり（宛先が 127.0.0.1:16379 でなければ、テストは失敗にして止まる。本番の Redis へ CLIENT KILL などを向けないため）。
+
+```powershell
+# aibyss-workspace で
+docker compose --profile test up -d --wait redis-test
+# このリポで
+$env:REDIS_TEST_URL = "redis://127.0.0.1:16379/0"; uv run --frozen pytest tests/test_bus_integration.py
+# aibyss-workspace で片付ける（全体を止める操作は本番の redis まで止めるので使わない）
+docker compose --profile test rm -sf redis-test
 ```
 
 `test_run_scripts.py` はスクリプトの写しを `pwsh` で流す（一時ディレクトリの中で、uv は呼び出しを記録するだけの偽物なので、実の env ファイルは読まず C2 も起動しない）。このぶん全体で 1 分弱かかる。`pwsh` がなければその場面は skip する。
@@ -277,8 +289,9 @@ uv run pytest -v
 
 | ファイル | テスト数 | 内容 |
 |---------|-------:|------|
-| test_api.py | 58 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback + /health) + 起動時のスキーマと書き込みの確認 |
-| test_bus.py | 23 | Redis Consumer + embedding enqueue hook + consumer が進んだ時刻 + append_event の連続失敗 |
+| test_api.py | 59 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback + /health) + 起動時のスキーマと書き込みの確認 + 終了処理 |
+| test_bus.py | 29 | Redis Consumer + embedding enqueue hook + consumer が進んだ時刻 + append_event の連続失敗 + ack の方針と consumer 名 |
+| test_bus_integration.py | 10 | 実の Redis（redis-test）での障害からの復帰（Redis 不在、XACK 失敗、ack 前の再起動、保存失敗の再試行と順番、DB 全体の故障、毒の隔離、group の消失、接続断）。`REDIS_TEST_URL` がなければ skip |
 | test_c2_db.py | 170 | c2_db CLI (backup / restore / delete の止まり方、実物の形の DB、`--from` の確認、C2 が動いているとき、同じファイルの別名、env loaded の表示、docstring の例) |
 | test_db.py | 29 | SQLite 操作 + embeddings + semantic 検索 + dim 動的解決 |
 | test_embedder.py | 16 | Deriver queue + batch 処理 + JSON 抽出 |

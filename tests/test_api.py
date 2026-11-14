@@ -1007,45 +1007,64 @@ async def test_post_event_does_not_clear_append_failing(
     assert resp_health.json()["reason"] == "append_failing"
 
 
-async def test_health_does_not_say_stale_while_a_batch_of_failing_appends_is_processed(
+async def test_health_does_not_say_stale_while_a_failing_append_is_retried(
     client, health_state, alive_consumer_task, monkeypatch, base_event
 ):
-    """1 回の読み取りで届いた分の処理が DB のロックで長引いても、consumer_stale とは言わず append_failing を返す。
+    """保存が DB のロックで長引き、同じ 1 件を読み直し続けても、consumer_stale とは言わず append_failing を返す。
 
-    WHY: 失敗する append は 1 件に数秒かかる。読み取りの時刻だけを見ると 2 件目で 10 秒を超えて consumer_stale になり、
-    案内に従って Redis を確かめることになるが、原因は DB。本物の consume_loop を時計の差し替えで流して確かめる。
+    WHY: 失敗する append は 1 件に数秒かかり、その後も ack せずに同じ先頭を読み直す。読み取りの時刻だけを見ると
+    10 秒を超えて consumer_stale になり、案内に従って Redis を確かめることになるが、原因は DB。
+    本物の consume_loop を時計の差し替えで流して確かめる。
     """
     from coral_chronicle import bus
+    from coral_chronicle.db import WriteProbe
 
     health_state(alive_consumer_task, last_read_age=None)
     now = _HEALTH_NOW
     monkeypatch.setattr(bus, "_monotonic", lambda: now)
+    # 読み直しの前の待ちは時計を進めないので、実際にも待たない
+    monkeypatch.setattr(bus, "_RETRY_INITIAL_SEC", 0.0)
+    monkeypatch.setattr(bus, "_RETRY_MAX_SEC", 0.0)
 
     async def slow_failing_append(_event: dict) -> None:
         nonlocal now
         now += 8.0
         raise OSError("database is locked")
 
+    async def probe_locked(*_args, **_kwargs):
+        # ロック中なので、5 回目でも「この 1 件の問題」とは決めつけない（隔離しない）
+        return WriteProbe("locked", OSError("database is locked"))
+
+    monkeypatch.setattr(bus, "probe_db_writable", probe_locked)
+
     reasons: list[str] = []
-
-    async def read_health_on_xack(*_args) -> None:
-        """1 件の処理が終わる直前（失敗を数えた後）の /health を控える。"""
-        body = (await client.get("/health")).json()
-        reasons.append(body.get("reason", body["status"]))
-
     fields = {b"event": json.dumps(base_event).encode("utf-8")}
     messages = [(f"{index}-0".encode(), fields) for index in range(5)]
+    reads = 0
+
+    async def pending_batch(**_kwargs):
+        """ack していないので、読むたびに失敗した先頭からの同じ分が返る。2 回目からは、読む前の /health を控える。"""
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            body = (await client.get("/health")).json()
+            reasons.append(body.get("reason", body["status"]))
+        if reads > 6:
+            raise asyncio.CancelledError()
+        return [(_HEALTH_STREAM.encode(), messages)]
+
     fake_client = AsyncMock()
-    fake_client.xreadgroup = AsyncMock(
-        side_effect=[[(_HEALTH_STREAM.encode(), messages)], asyncio.CancelledError()]
-    )
-    fake_client.xack = read_health_on_xack
+    fake_client.xreadgroup = pending_batch
+    fake_client.xautoclaim = AsyncMock(return_value=[b"0-0", [], []])
     monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
 
     with patch.object(bus, "append_event", new=slow_failing_append):
         await bus.consume_loop()
 
-    assert reasons == ["ok", "ok", "append_failing", "append_failing", "append_failing"]
+    # 失敗が 1 回、2 回のうちは ok、3 回目からは append_failing。8 秒ずつ進んでも stale にはならない
+    assert reasons == ["ok", "ok", "append_failing", "append_failing", "append_failing", "append_failing"]
+    # 失敗した分は ack しない（PEL に残して読み直す）
+    fake_client.xack.assert_not_awaited()
 
 
 @pytest.fixture
@@ -1268,7 +1287,6 @@ async def test_lifespan_stops_when_db_path_is_empty(stoppable_lifespan, readable
     assert app.state.consumer_task is None
 
 
-@pytest.mark.xfail(strict=True, reason="P3 の C2 の修正の前（旧コードは consumer の例外で終了処理が抜ける）。修正の commit で外す")
 async def test_shutdown_stops_the_deriver_even_when_the_consumer_crashed(
     stoppable_lifespan, readable_schema, monkeypatch, caplog
 ):

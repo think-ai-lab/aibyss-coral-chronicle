@@ -22,7 +22,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import aiosqlite
 import jsonschema
@@ -189,6 +189,52 @@ DB_PATH: str = os.environ.get("C2_DB_PATH", "./data/c2.db")
 
 def _db_path() -> str:
     return os.environ.get("C2_DB_PATH", DB_PATH)
+
+
+class WriteProbe(NamedTuple):
+    """
+    DB に書けるかを確かめた結果。
+
+    status:
+      "ok"         … 書ける
+      "locked"     … 別の接続がロックを持っていて、確かめられなかった
+      "unwritable" … 書けない（読み取り専用の属性や権限、テーブルがない、ディスクの不調など、ロック以外の理由）
+    error: 確かめるときに出た例外（ok なら None）
+    """
+
+    status: str
+    error: Exception | None = None
+
+
+async def probe_db_writable(db_path: str | None = None) -> WriteProbe:
+    """
+    DB に書けるかを、ファイルを変えずに確かめる。
+
+    0 行の UPDATE で書き込みの経路を通す。BEGIN IMMEDIATE は読み取り専用の DB でも成功するので使えない。
+    確かめるだけなので、ロックは既定の 5 秒も待たない。
+
+    WHY: 起動時の確認（main.py）と、保存に失敗し続ける 1 件が「その 1 件の問題」か「DB 全体の故障」かの
+    見分け（bus.py）で、同じ判定を使う。
+
+    Args:
+        db_path: 確かめる DB。省略時は C2_DB_PATH。
+
+    Returns:
+        WriteProbe
+    """
+    path = db_path or _db_path()
+    try:
+        async with aiosqlite.connect(path, timeout=1) as db:
+            try:
+                await db.execute("UPDATE raw_events SET ver = ver WHERE 0")
+            except aiosqlite.OperationalError as exc:
+                if "locked" in str(exc):
+                    return WriteProbe("locked", exc)
+                return WriteProbe("unwritable", exc)
+            await db.rollback()
+    except (aiosqlite.Error, OSError) as exc:
+        return WriteProbe("unwritable", exc)
+    return WriteProbe("ok")
 
 async def _ensure_vec_extension(db: aiosqlite.Connection) -> None:
     """

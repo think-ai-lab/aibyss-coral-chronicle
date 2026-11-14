@@ -34,17 +34,13 @@ import redis.asyncio as aioredis
 import redis.exceptions
 
 from coral_chronicle import bus
-from coral_chronicle.db import get_timeline
+from coral_chronicle.db import WriteProbe, get_timeline
 
 # docker-compose.yml の redis-test と同じポート。
 _REDIS_TEST_PORT = 16379
 
 # 1 つの待ちの上限。直った実装なら 1〜2 秒で満たすので、旧実装の赤を待ちすぎない長さにする。
 _WAIT_SEC = 10.0
-
-# P3 の修正の前の挙動を記録する印。修正の commit で外す。
-# WHY: 先にテストを commit して、直す前は赤（落ちる）ことを記録に残す。strict なので、直る前に通れば印の外し忘れとして赤になる。
-_BEFORE_P3_FIX = pytest.mark.xfail(strict=True, reason="P3 の C2 の修正の前（旧コードはこの障害から戻れない）")
 
 
 # ─── 宛先と後片付け ──────────────────────────────────────────────
@@ -100,9 +96,9 @@ def fresh_bus_state(monkeypatch):
     """モジュール変数の状態をテストごとに初期化し、再試行の待ちを縮める。"""
     monkeypatch.setattr(bus, "_last_progress_at", None)
     monkeypatch.setattr(bus, "_append_failures", 0)
-    # 再試行の待ち（P3 の実装の名前）。旧実装にはないので raising=False。
-    monkeypatch.setattr(bus, "_RETRY_INITIAL_SEC", 0.05, raising=False)
-    monkeypatch.setattr(bus, "_RETRY_MAX_SEC", 0.2, raising=False)
+    # 再試行の待ちを縮める（本番は 1 秒から 5 秒）。
+    monkeypatch.setattr(bus, "_RETRY_INITIAL_SEC", 0.05)
+    monkeypatch.setattr(bus, "_RETRY_MAX_SEC", 0.2)
 
 
 # ─── TCP 中継 ────────────────────────────────────────────────────
@@ -273,7 +269,6 @@ def _pending_becomes(client, names: SimpleNamespace, expected: int):
 # ─── テスト ───────────────────────────────────────────────────────
 
 
-@_BEFORE_P3_FIX
 async def test_catches_up_when_redis_comes_back_after_c2_started(monkeypatch, redis_client, relay, names, fresh_db):
     """起動時に Redis へ届かなくても consumer は終わらず、届くようになったら追いつく。"""
     relay.go_down()
@@ -291,7 +286,6 @@ async def test_catches_up_when_redis_comes_back_after_c2_started(monkeypatch, re
         assert await _wait_for(_pending_becomes(redis_client, names, 0))
 
 
-@_BEFORE_P3_FIX
 async def test_survives_a_failed_xack_and_processes_the_rest(monkeypatch, redis_client, relay, names, fresh_db):
     """XACK が 1 回失敗しても consumer は終わらず、同じ読み取りで届いた残りも保存する。"""
     original_xack = aioredis.Redis.xack
@@ -316,7 +310,6 @@ async def test_survives_a_failed_xack_and_processes_the_rest(monkeypatch, redis_
         assert not task.done()
 
 
-@_BEFORE_P3_FIX
 async def test_restart_between_append_and_ack_stores_the_event_once(monkeypatch, redis_client, relay, names, fresh_db):
     """保存した後、ack の前に落ちても、再起動で未 ack を拾い直し、保存は 1 回だけになる。"""
     original_xack = aioredis.Redis.xack
@@ -340,7 +333,6 @@ async def test_restart_between_append_and_ack_stores_the_event_once(monkeypatch,
         assert not task.done()
 
 
-@_BEFORE_P3_FIX
 async def test_failed_append_is_retried_and_keeps_the_order(monkeypatch, redis_client, relay, names, fresh_db):
     """1 件の保存が一時的に失敗しても捨てず、やり直して、stream_idx の順も Redis の順のまま保つ。"""
     real_append = bus.append_event
@@ -364,7 +356,6 @@ async def test_failed_append_is_retried_and_keeps_the_order(monkeypatch, redis_c
         assert await _wait_for(_pending_becomes(redis_client, names, 0))
 
 
-@_BEFORE_P3_FIX
 async def test_db_outage_keeps_the_events_and_catches_up_in_order(monkeypatch, redis_client, relay, names, fresh_db):
     """DB 全体が書けない間は ack せずに待ち、直れば C2 を再起動しなくても順番どおりに追いつく。"""
     real_append = bus.append_event
@@ -376,10 +367,10 @@ async def test_db_outage_keeps_the_events_and_catches_up_in_order(monkeypatch, r
         return await real_append(event, *args, **kwargs)
 
     async def probe_unwritable(*_args, **_kwargs):
-        return "readonly"
+        return WriteProbe("unwritable", OSError("injected: disk I/O error"))
 
     monkeypatch.setattr(bus, "append_event", outage_append)
-    monkeypatch.setattr(bus, "probe_db_writable", probe_unwritable, raising=False)
+    monkeypatch.setattr(bus, "probe_db_writable", probe_unwritable)
     _point_consumer_at(monkeypatch, relay.url, names)
     events = [_event(names, text=f"障害中 {index}") for index in range(3)]
     for event in events:
@@ -403,7 +394,6 @@ async def test_db_outage_keeps_the_events_and_catches_up_in_order(monkeypatch, r
         assert not task.done()
 
 
-@_BEFORE_P3_FIX
 async def test_poison_event_is_quarantined_after_five_attempts(monkeypatch, redis_client, relay, names, fresh_db, caplog):
     """DB に書けるのに同じ 1 件だけが失敗し続けるなら、5 回で隔離して ack し、後ろを進める。"""
     caplog.set_level(logging.ERROR, logger="coral_chronicle.bus")
@@ -419,10 +409,10 @@ async def test_poison_event_is_quarantined_after_five_attempts(monkeypatch, redi
         return await real_append(event, *args, **kwargs)
 
     async def probe_writable(*_args, **_kwargs):
-        return "ok"
+        return WriteProbe("ok")
 
     monkeypatch.setattr(bus, "append_event", poison_append)
-    monkeypatch.setattr(bus, "probe_db_writable", probe_writable, raising=False)
+    monkeypatch.setattr(bus, "probe_db_writable", probe_writable)
     _point_consumer_at(monkeypatch, relay.url, names)
     for event in events:
         await _xadd(redis_client, names, event)
@@ -436,7 +426,6 @@ async def test_poison_event_is_quarantined_after_five_attempts(monkeypatch, redi
     assert any("隔離" in record.getMessage() and poison_id in record.getMessage() for record in caplog.records)
 
 
-@_BEFORE_P3_FIX
 async def test_recreates_the_group_when_it_disappears(monkeypatch, redis_client, relay, names, fresh_db):
     """Redis のデータごと group が消えても（NOGROUP）、作り直して読み続ける。"""
     _point_consumer_at(monkeypatch, relay.url, names)
