@@ -16,6 +16,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 
+# P3 の修正の前の挙動を記録する印。修正の commit で外す。
+# WHY: 先にテストを commit して、直す前は赤（落ちる）ことを記録に残す。strict なので、直る前に通れば印の外し忘れとして赤になる。
+_BEFORE_P3_FIX = pytest.mark.xfail(strict=True, reason="P3 の C2 の修正の前（旧コードは失敗を ack し、consumer 名に PID を入れる）")
+
 # ─── フィクスチャ ────────────────────────────────────────────────
 
 @pytest.fixture
@@ -546,14 +550,10 @@ async def test_append_failing_turns_true_at_third_consecutive_failure(
     assert bus.append_failing() is True
 
 
-@pytest.mark.parametrize(
-    "inserted",
-    [pytest.param(True, id="inserted"), pytest.param(False, id="duplicate")],
-)
-async def test_append_failing_clears_when_append_returns(
-    fake_redis_client, valid_event, no_append_failures, inserted
+async def test_append_failing_clears_when_a_new_event_is_written(
+    fake_redis_client, valid_event, no_append_failures
 ):
-    """append_event が返れば、新規でも重複でも偽へ戻る。その後は 3 回続くまで真にならない。"""
+    """新しいイベントを書けたら偽へ戻る。その後は 3 回続くまで真にならない。"""
     from coral_chronicle import bus
 
     for _ in range(bus.APPEND_FAILING_AFTER):
@@ -561,12 +561,33 @@ async def test_append_failing_clears_when_append_returns(
     assert bus.append_failing() is True
 
     await _process_with_append(
-        fake_redis_client, valid_event, _append_returned(valid_event, inserted=inserted)
+        fake_redis_client, valid_event, _append_returned(valid_event, inserted=True)
     )
     assert bus.append_failing() is False
 
     await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
     assert bus.append_failing() is False
+
+
+@_BEFORE_P3_FIX
+async def test_duplicate_does_not_end_the_failure_run(
+    fake_redis_client, valid_event, no_append_failures
+):
+    """重複は読み取りだけで返るので、書ける証明にならない。連続失敗を途切れさせない。
+
+    WHY: 失敗した分を ack せずに読み直すと、保存済みの分も重複として届く。重複で途切れると、
+    書けないままでも 503 が消えてしまう。
+    """
+    from coral_chronicle import bus
+
+    for _ in range(bus.APPEND_FAILING_AFTER):
+        await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
+    assert bus.append_failing() is True
+
+    await _process_with_append(
+        fake_redis_client, valid_event, _append_returned(valid_event, inserted=False)
+    )
+    assert bus.append_failing() is True
 
 
 async def test_append_failing_ignores_schema_invalid_events(
@@ -625,8 +646,84 @@ async def test_append_failing_ignores_undecodable_messages(
     assert bus.append_failing() is False
 
 
-async def test_failed_append_is_still_acked(fake_redis_client, valid_event, no_append_failures):
-    """失敗を数えるようになっても、失敗した分は今までどおり ack される。"""
+@_BEFORE_P3_FIX
+async def test_failed_append_is_not_acked(fake_redis_client, valid_event, no_append_failures):
+    """保存に失敗した分は ack しない（G-5）。PEL に残し、直ってから読み直して保存する。
+
+    WHY: ack すると Redis の側で「処理済み」になり、DB を直しても C2 は読み直さない。
+    """
     await _process_with_append(fake_redis_client, valid_event, OSError("disk full"))
 
-    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"40-0")
+    fake_redis_client.xack.assert_not_awaited()
+
+
+@_BEFORE_P3_FIX
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b"[1, 2, 3]", id="array"),
+        pytest.param(b'"just a string"', id="string"),
+        pytest.param(b"42", id="number"),
+        pytest.param(b"null", id="null"),
+    ],
+)
+async def test_non_object_json_is_acked_without_stopping_the_consumer(fake_redis_client, no_append_failures, raw):
+    """JSON として読めてもオブジェクトでなければ、直しようがないので ack して捨てる。例外で consumer を止めない。"""
+    from coral_chronicle import bus
+
+    await bus._process_message(
+        client=fake_redis_client,
+        stream="aibyss:events",
+        group="cg-c2",
+        consumer="test-consumer",
+        msg_id=b"42-0",
+        fields={b"event": raw},
+    )
+
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"42-0")
+    assert bus.append_failing() is False
+
+
+@_BEFORE_P3_FIX
+def test_default_consumer_name_is_the_same_after_a_restart(monkeypatch):
+    """既定の consumer 名にプロセス ID を入れない。
+
+    WHY: 名前が変わると、前のプロセスが ack しないまま残した分（PEL）を、再起動後の C2 が自分の分として読み直せない。
+    """
+    import socket
+
+    from coral_chronicle import bus
+
+    monkeypatch.delenv("REDIS_CONSUMER_NAME", raising=False)
+
+    assert bus._consumer_name() == f"c2-{socket.gethostname()}"
+
+
+@_BEFORE_P3_FIX
+async def test_consumer_pins_the_protocol_and_the_timeouts(monkeypatch):
+    """Redis への接続は RESP2 と、接続と読み書きの上限を明示する。
+
+    WHY: RESP3 では XREADGROUP の戻りの形が変わり、今の読み方が黙って壊れる。上限がないと、Redis が答えなくなった
+    ときに読み取りが返らず、つなぎ直しも始まらない。
+    """
+    from coral_chronicle import bus
+
+    captured: dict = {}
+
+    class _Stop(Exception):
+        pass
+
+    def fake_from_url(*_args, **kwargs):
+        captured.update(kwargs)
+        raise _Stop()
+
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setattr(bus.aioredis, "from_url", fake_from_url)
+
+    with pytest.raises(_Stop):
+        await bus.consume_loop()
+
+    assert captured.get("protocol") == 2
+    assert captured.get("socket_connect_timeout") == 5
+    assert captured.get("socket_timeout") == 5
+    assert captured.get("decode_responses") is False

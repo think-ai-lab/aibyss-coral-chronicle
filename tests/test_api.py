@@ -1266,3 +1266,45 @@ async def test_lifespan_stops_when_db_path_is_empty(stoppable_lifespan, readable
             pytest.fail("空の C2_DB_PATH で起動した")
 
     assert app.state.consumer_task is None
+
+
+@pytest.mark.xfail(strict=True, reason="P3 の C2 の修正の前（旧コードは consumer の例外で終了処理が抜ける）。修正の commit で外す")
+async def test_shutdown_stops_the_deriver_even_when_the_consumer_crashed(
+    stoppable_lifespan, readable_schema, monkeypatch, caplog
+):
+    """consumer が例外で終わっていても、終了時に deriver を止め、終了処理そのものは失敗させない。
+
+    WHY: consumer の例外を await で受けたところで終了処理が抜けると、deriver の cancel が飛ばされ、
+    uvicorn に Application shutdown failed が出る。consumer が終わったこと自体は、その時点で critical のログに残す。
+    """
+    import coral_chronicle.embedder as embedder_module
+    import coral_chronicle.main as main_module
+
+    app, lifespan = stoppable_lifespan
+
+    async def crashing_consumer():
+        raise RuntimeError("injected: consumer crashed")
+
+    deriver_cancelled = asyncio.Event()
+
+    async def endless_deriver():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            deriver_cancelled.set()
+            raise
+
+    monkeypatch.setattr(main_module, "consume_loop", crashing_consumer)
+    monkeypatch.setattr(embedder_module, "deriver_loop", endless_deriver)
+    monkeypatch.setenv("C2_EMBED_ENABLED", "true")
+
+    with caplog.at_level(logging.CRITICAL, logger="coral_chronicle.main"):
+        async with lifespan(app):
+            # consumer が先に終わるのを待つ
+            for _ in range(100):
+                if app.state.consumer_task.done():
+                    break
+                await asyncio.sleep(0.01)
+
+    assert deriver_cancelled.is_set(), "consumer の例外で deriver の cancel が飛ばされた"
+    assert any(record.levelno == logging.CRITICAL and "consumer" in record.getMessage().lower() for record in caplog.records)
