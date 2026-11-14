@@ -10,6 +10,7 @@ tests/test_bus.py — bus.py の単体テスト（Redis 本体不要、fake clie
 import asyncio
 import itertools
 import json
+import sqlite3
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -720,3 +721,172 @@ async def test_consumer_pins_the_protocol_and_the_timeouts(monkeypatch):
     assert captured.get("socket_connect_timeout") == 5
     assert captured.get("socket_timeout") == 5
     assert captured.get("decode_responses") is False
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 査読で見つかった、consumer を止める入力と、正史を捨てる隔離
+# ═══════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"a": ' + b"9" * 5000 + b"}", id="integer-over-4300-digits"),
+        pytest.param(b"[" * 100000, id="deeply-nested"),
+        pytest.param(b"\xff\xfe", id="not-utf8"),
+    ],
+)
+async def test_json_that_python_cannot_decode_is_acked(fake_redis_client, no_append_failures, raw):
+    """JSONDecodeError でない ValueError と RecursionError も JSON 不正として ack する。
+
+    WHY: 握らないと例外が consume_loop を抜けて consumer が止まる。その 1 件は PEL の先頭に残るので、
+    再起動しても同じ 1 件で止まり続け、後ろの正史が永久に入らない。
+    """
+    from coral_chronicle import bus
+
+    with patch.object(bus, "append_event", new=AsyncMock()) as mock_append:
+        handled = await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"50-0",
+            fields={b"event": raw},
+        )
+
+    assert handled is True
+    mock_append.assert_not_awaited()
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"50-0")
+    assert bus.append_failing() is False
+
+
+async def test_entry_deleted_from_the_stream_is_acked_as_deleted(fake_redis_client, caplog):
+    """redis-py は、PEL に残ったままストリームから消された entry を空の fields で返す。消えたものとして ack する。"""
+    import logging
+
+    from coral_chronicle import bus
+
+    caplog.set_level(logging.ERROR, logger="coral_chronicle.bus")
+    handled = await bus._process_message(
+        client=fake_redis_client,
+        stream="aibyss:events",
+        group="cg-c2",
+        consumer="test-consumer",
+        msg_id=b"51-0",
+        fields={},
+    )
+
+    assert handled is True
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"51-0")
+    assert any("消えています" in record.getMessage() for record in caplog.records)
+
+
+def _probe(status: str):
+    """書き込み確認の偽物と、呼ばれた回数の控えを返す。"""
+    from coral_chronicle.db import WriteProbe
+
+    calls = {"n": 0}
+
+    async def probe(*_args, **_kwargs):
+        calls["n"] += 1
+        return WriteProbe(status)
+
+    return probe, calls
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(sqlite3.OperationalError("database or disk is full"), id="disk-full"),
+        pytest.param(sqlite3.OperationalError("database is locked"), id="locked"),
+        pytest.param(sqlite3.OperationalError("disk I/O error"), id="io-error"),
+        pytest.param(sqlite3.OperationalError("attempt to write a readonly database"), id="readonly"),
+        pytest.param(sqlite3.DatabaseError("database disk image is malformed"), id="corrupt"),
+        pytest.param(OSError("disk full"), id="os-error"),
+    ],
+)
+@pytest.mark.parametrize("attempt", [5, 6, 50])
+async def test_database_side_failure_is_never_quarantined(
+    monkeypatch, fake_redis_client, valid_event, no_append_failures, error, attempt
+):
+    """DB 全体の故障の型なら、書き込み確認が「書ける」と答えても隔離しない（正史を捨てない）。
+
+    WHY: 書き込み確認は 0 行の UPDATE でページを書かないので、ディスク不足や書き込みの I/O の失敗では「書ける」と
+    答える。ロックが 5 回目の失敗の直後に解けたときも同じ。そこで隔離すると、DB が直るまで後ろの event も
+    1 件ずつ捨てる。
+    """
+    from coral_chronicle import bus
+
+    probe, calls = _probe("ok")
+    monkeypatch.setattr(bus, "probe_db_writable", probe)
+    with patch.object(bus, "append_event", new=AsyncMock(side_effect=error)):
+        handled = await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"52-0",
+            fields=_make_fields(valid_event),
+            attempt=attempt,
+        )
+
+    assert handled is False
+    fake_redis_client.xack.assert_not_awaited()
+    assert calls["n"] == 0, "DB 側の故障では書き込み確認も呼ばない"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(TypeError("a bug that only this event hits"), id="type-error"),
+        pytest.param(OverflowError("Python int too large to convert to SQLite INTEGER"), id="huge-seq"),
+        pytest.param(sqlite3.IntegrityError("NOT NULL constraint failed: raw_events.ts"), id="constraint"),
+        pytest.param(sqlite3.DataError("string or blob too big"), id="too-big"),
+    ],
+)
+async def test_event_side_failure_is_quarantined_when_the_db_is_writable(
+    monkeypatch, fake_redis_client, valid_event, no_append_failures, error
+):
+    """その 1 件の中身が原因になりうる例外は、5 回目に書き込み確認が通れば今までどおり隔離する。"""
+    from coral_chronicle import bus
+
+    probe, calls = _probe("ok")
+    monkeypatch.setattr(bus, "probe_db_writable", probe)
+    with patch.object(bus, "append_event", new=AsyncMock(side_effect=error)):
+        handled = await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"53-0",
+            fields=_make_fields(valid_event),
+            attempt=bus.MAX_APPEND_ATTEMPTS,
+        )
+
+    assert handled is True
+    fake_redis_client.xack.assert_awaited_once_with("aibyss:events", "cg-c2", b"53-0")
+    assert calls["n"] == 1
+
+
+async def test_event_side_failure_waits_while_the_db_is_not_writable(
+    monkeypatch, fake_redis_client, valid_event, no_append_failures
+):
+    """中身が原因に見える例外でも、書き込み確認が「書けない」なら隔離しない（今までどおり）。"""
+    from coral_chronicle import bus
+
+    probe, calls = _probe("unwritable")
+    monkeypatch.setattr(bus, "probe_db_writable", probe)
+    with patch.object(bus, "append_event", new=AsyncMock(side_effect=TypeError("x"))):
+        handled = await bus._process_message(
+            client=fake_redis_client,
+            stream="aibyss:events",
+            group="cg-c2",
+            consumer="test-consumer",
+            msg_id=b"54-0",
+            fields=_make_fields(valid_event),
+            attempt=bus.MAX_APPEND_ATTEMPTS,
+        )
+
+    assert handled is False
+    fake_redis_client.xack.assert_not_awaited()
+    assert calls["n"] == 1

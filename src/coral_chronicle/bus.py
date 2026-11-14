@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import time
 
 import jsonschema
@@ -81,6 +82,10 @@ _RETRY_MAX_SEC = 5.0
 # WHY: 隔離しないと、壊れた 1 件が先頭に居座って後ろが進まない。DB 全体が書けないときは隔離せず待つ
 #      （長い障害でも正史を捨てない）。
 MAX_APPEND_ATTEMPTS = 5
+
+# sqlite3 の例外のうち、その 1 件の中身が原因になりうるもの（制約違反、大きすぎる値）。
+# これ以外の sqlite3.DatabaseError（OperationalError、破損など）は DB 全体の故障とみなす（_is_database_side）。
+_PER_EVENT_DB_ERRORS = (sqlite3.IntegrityError, sqlite3.DataError)
 
 # 他の consumer 名の未 ack を引き取るまでの待ち（ミリ秒）。
 # WHY: 動いている別の consumer が処理している最中の分を横取りしないよう、しばらく放置されたものだけを引き取る。
@@ -228,6 +233,21 @@ async def _claim_orphans(client: aioredis.Redis, stream: str, group: str, consum
 
 # ─── 1 メッセージの処理 ───────────────────────────────────────────
 
+def _is_database_side(exc: BaseException) -> bool:
+    """
+    append_event の例外が、DB 全体の故障（ロック、容量不足、I/O、読み取り専用、破損）に由来するなら True を返す。
+
+    WHY: 毒の隔離の前の書き込み確認（db.probe_db_writable）は 0 行の UPDATE で、ページを書かない。
+    容量不足や書き込みの I/O の失敗では「書ける」と答え、ロックが 5 回目の失敗の直後に解けたときも「書ける」と
+    答える。その確認だけで隔離すると、DB が直るまで後ろの event も 1 件ずつ捨て、正史に穴が開く。
+    例外の型でも分け、その 1 件の中身が原因になりうる例外（制約違反、大きすぎる値、型の誤りなど）だけを毒の候補にする。
+    OSError は event の中身と関係がないので DB 側に数える。
+    """
+    if isinstance(exc, OSError):
+        return True
+    return isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, _PER_EVENT_DB_ERRORS)
+
+
 async def _process_message(
     client: aioredis.Redis,
     stream: str,
@@ -241,11 +261,12 @@ async def _process_message(
     1 件のメッセージを処理する。
 
     異常系の方針:
-      - fields が None（PEL に残ったまま、ストリームからは消された）→ error log + XACK
+      - fields が空か None（PEL に残ったまま、ストリームからは消された）→ error log + XACK
       - event フィールドの欠落、JSON 不正、オブジェクトでない JSON → error log + XACK（直しようがない）
       - スキーマ不正 → error log + XACK。連続失敗には数えない（C2 の故障ではない）
       - append_event のそれ以外の例外 → error log。XACK しない。連続失敗に数える。
-        同じ 1 件が MAX_APPEND_ATTEMPTS 回目も失敗し、DB には書けるなら、隔離（error log + XACK）する
+        同じ 1 件が MAX_APPEND_ATTEMPTS 回目も失敗し、例外が DB 全体の故障の型でなく（_is_database_side）、
+        DB には書けるなら、隔離（error log + XACK）する
 
     Args:
         attempt: この 1 件を処理するのが何回目か（1 から）。
@@ -258,7 +279,9 @@ async def _process_message(
         redis.exceptions.RedisError: XACK に失敗したとき。呼び出し側が待ってから読み直す
             （保存済みなら重複として片付く）。
     """
-    if fields is None:
+    # WHY 空も見る: redis-py 7.3 は、PEL に残ったままストリームから消された entry を (id, {}) で返す（None ではない）。
+    #     XADD はフィールドを 1 つ以上要るので、空は消されたものだけ。
+    if not fields:
         logger.error("PEL に残っていたメッセージが、ストリームから消えています（破棄）: msg_id=%s", msg_id)
         await client.xack(stream, group, msg_id)
         return True
@@ -274,9 +297,12 @@ async def _process_message(
         return True
 
     # JSON decode
+    # WHY ValueError と RecursionError: JSONDecodeError と UnicodeDecodeError は ValueError の子。4300 桁を超える整数は
+    #     JSONDecodeError でない ValueError、深い入れ子は RecursionError になる。握らないと consumer が止まり、
+    #     PEL の先頭に残るので、再起動しても同じ 1 件で止まり続ける。
     try:
         event = json.loads(raw_value.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         logger.error(
             "JSON decode 失敗（破棄）: msg_id=%s error=%s",
             msg_id,
@@ -307,7 +333,8 @@ async def _process_message(
         return True
     except Exception as exc:
         _record_append_failure()
-        if attempt >= MAX_APPEND_ATTEMPTS:
+        # DB 全体の故障の型なら、何回目でも隔離しない（書き込み確認も呼ばない）。_is_database_side を参照。
+        if attempt >= MAX_APPEND_ATTEMPTS and not _is_database_side(exc):
             probe = await probe_db_writable()
             if probe.status == "ok":
                 logger.error(
