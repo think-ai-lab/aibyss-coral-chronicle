@@ -48,7 +48,8 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
       なければ exit 1 で止まる。backup は読むだけなので警告のみで進む
     - --env が .env 以外の restore / delete は、そのファイルの C2_DB_PATH が本番と別の DB を
       指して効いていること。次のどれかなら exit 1 で止まり、エラーに実際の宛先を出す:
-        - C2_DB_PATH が空か無い（空ファイル、キーなし、コメントアウト、1 行目の BOM）
+        - C2_DB_PATH が空か無い（空ファイル、キーなし、コメントアウト、1 行目の BOM。
+          BOM は python-dotenv 1.2.3 以前だけ。1.2.4 以降は BOM を外して読むのでキーが効く）
         - 読み込んだ後の宛先がその値と違う（PYTHON_DOTENV_DISABLED など）
         - .env の値か既定の ./data/c2.db と同じパスを指す（.env の写しなど）
     - --env が .env のときは backup も含めて、宛先とポートが .env のとおりであること（行がなければ
@@ -879,7 +880,7 @@ def _require_isolated_db(env_file: str, command: str) -> int:
     if not declared:
         reason = (
             f"{env_file} does not set C2_DB_PATH "
-            "(empty, commented out, or hidden by a BOM on the first line)."
+            "(empty, commented out, or, with python-dotenv 1.2.3 or older, hidden by a BOM on the first line)."
         )
     elif _comparable_db_path(declared) != _comparable_db_path(actual):
         reason = f"C2_DB_PATH from {env_file} was not applied (is PYTHON_DOTENV_DISABLED set?)."
