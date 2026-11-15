@@ -1,3 +1,6 @@
+#Requires -Version 7.5
+# WHY: 下の <# との間の空行を消さない。隣の行のコメントは 1 つのブロックとして読まれ、Get-Help がヘルプを見つけられなくなる。
+
 <#
 .SYNOPSIS
     C2 SQLite DB のバックアップ・リストア・削除を行うラッパースクリプト。
@@ -31,6 +34,7 @@
 .PARAMETER From
     restore サブコマンド用。バックアップファイルパス（必須）。
     リポルートからの相対パス、または絶対パスのいずれも可。
+    宛先そのもの、DB でないファイル、壊れたファイル、raw_events のない DB なら、宛先に触らず exit 1 で止まる。
 
 .PARAMETER NoSafetyBackup
     restore サブコマンド用。上書き前の自動退避をスキップ（危険、推奨しない）。
@@ -97,6 +101,20 @@
       restore / delete は C2 サービスが停止していることを要求する（ポート listening
       でチェック）。先に aibyss-workspace/scripts/aibyss.ps1 stop で停止すること。
       backup は sqlite3.backup() のオンライン API なので起動中でも安全。
+
+    【env ファイルと宛先の確認】
+      restore / delete は対象モードの env ファイル（dev: .env.dev、prod: .env）が
+      なければ exit 1 で止まる。ないまま進むと C2_DB_PATH が本番 DB を指したままに
+      なるため。backup は読むだけなので警告のみで進む。
+      dev モードの restore / delete は、次のどれかでも exit 1 で止まり、エラーに実際の
+      宛先を出す。本番を触るときは prod モード（--env .env）を指定する。
+        - .env.dev の C2_DB_PATH が空か無い（空ファイル、キーなし、コメントアウト、1 行目の BOM）
+        - 読み込んだ後の宛先がその値と違う（PYTHON_DOTENV_DISABLED など）
+        - .env の値か既定の ./data/c2.db と同じパスを指す（.env の写しなど）
+      prod モードは backup も含めて、宛先とポートが .env のとおり（行がなければ既定の
+      ./data/c2.db と 8100）でなければ exit 1 で止まり、何も触らない。run_dev.ps1 を流した
+      シェルには C2_DB_PATH と C2_API_PORT が残り、.env より勝つため。案内のとおり
+      Remove-Item Env:C2_DB_PATH, Env:C2_API_PORT で外してから流し直す。
 
     【バックアップ方式】
       Python sqlite3.backup() API による一貫スナップショット。WAL モード移行時
@@ -176,7 +194,7 @@ function Show-C2DbHelp {
     Write-Host ""
     Write-Host "モード:" -ForegroundColor Yellow
     Write-Host "  dev    : 開発 DB（data/c2-dev.db、port 8101）— .env + .env.dev を読む"
-    Write-Host "  prod   : 本番 DB（data/c2.db、port 8100）— .env のみ"
+    Write-Host "  prod   : 本番 DB（data/c2.db、port 8100）— .env のみ（シェルに残った値が別の宛先を指していれば止まる）"
     Write-Host ""
     Write-Host "例:" -ForegroundColor Yellow
     Write-Host "  .\scripts\c2-db.ps1 backup                          " -NoNewline; Write-Host "# dev DB を data/backups/ に" -ForegroundColor Gray
@@ -192,7 +210,7 @@ function Show-C2DbHelp {
     Write-Host "  .\scripts\c2-db.ps1 -Detailed   " -NoNewline; Write-Host "# Get-Help -Full（全オプション・全例）" -ForegroundColor Gray
     Write-Host ""
     Write-Host "── append-only な正史を尊重するため、delete は default で archive モード ──" -ForegroundColor Gray
-    Write-Host "── -HardDelete は明示 opt-in（dry-run / 確認プロンプト必須） ──" -ForegroundColor Gray
+    Write-Host "── -HardDelete は明示 opt-in（確認プロンプト必須、-DryRun は任意。全削除は -Yes でも DELETE ALL の入力を求める） ──" -ForegroundColor Gray
     Write-Host ""
 }
 
@@ -247,7 +265,8 @@ switch ($Command) {
 # ── リポルートに移動して uv 経由で実行 ──
 # WHY: uv run は CWD を pyproject.toml のあるディレクトリ基準で解決するため、
 #      明示的に Push-Location する。終了時 (try/finally) で必ず Pop-Location。
-Push-Location $RepoRoot
+#      -LiteralPath は [ ] を含むパスをワイルドカードとして読ませないため。
+Push-Location -LiteralPath $RepoRoot
 try {
     Write-Host "[c2-db] uv run $($pyArgs -join ' ')" -ForegroundColor Cyan
     & uv run @pyArgs

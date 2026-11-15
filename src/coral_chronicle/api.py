@@ -6,6 +6,7 @@ api.py — FastAPI ルーター
   GET  /timeline        — stream_idx ASC でイベント一覧を返す
   GET  /retrieve        — RAG 用の意味検索（v0.1: LIKE ベース / v0.2: sqlite-vec 予定）
   GET  /retrieve/recent — 会話履歴の時系列取得（stream_id 単位の直近 N 件）
+  GET  /health          — consumer が記録を続けているか（起動確認・点検用）
 
 【設計契約メモ】(system.md §2.2)
   POST /events は補助入口。
@@ -18,10 +19,17 @@ import time
 from typing import Any
 
 import jsonschema
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from .bus import (
+    CONSUMER_STALE_AFTER_SEC,
+    _stream_key,
+    append_failing,
+    consumer_enabled,
+    consumer_progress_age_sec,
+)
 from .db import (
     VecExtensionNotAvailable,
     append_event,
@@ -373,4 +381,68 @@ async def get_retrieve_recent(
             "elapsed_ms": elapsed_ms,
             "search_mode": "recent",
         },
+    )
+
+
+# ─── GET /health ─────────────────────────────────────────────────
+#
+# listen しているかだけでは判定にならない。consumer のタスクが例外で終わっても API は
+# 応答を続けるので、「歴史書が記録を続けているか」はタスクの生死と consumer の鮮度で見る。
+# 読めていても正史へ書けていなければ記録は止まっているので、append_event の連続失敗も見る。
+#
+# どの状態でもストリーム名を返す。WHY: 別のモードで動いている C2 を 200 だけでは見分けられない
+# ので、確認する側が「期待したストリームを読んでいるか」まで比べられるようにする。
+#
+# last_read_age_sec は consumer が最後に進んでからの秒数（読み取りの成功か、1 件の処理の完了）。
+# キーの名前は aibyss status や起動確認が読む約束なので変えない。
+
+@router.get("/health")
+async def get_health(request: Request) -> JSONResponse:
+    """
+    Bus consumer が記録を続けているかを返す。
+
+    Response:
+      200 {"status": "disabled", "stream": "aibyss:events"}
+          REDIS_URL が空で、consumer を動かさない構成
+      200 {"status": "ok", "stream": "aibyss:events", "last_read_age_sec": 0.8}
+          タスクが生きていて、consumer が最後に進んでから（XREADGROUP の成功か 1 件の処理の完了。空応答を含む）
+          10 秒以内で、append_event が失敗し続けていない
+      503 {"status": "degraded", "stream": "aibyss:events", "reason": "consumer_stopped",
+           "last_read_age_sec": 12.3 | null}
+          タスクが終了している、または起動していない
+      503 {"status": "degraded", "stream": "aibyss:events", "reason": "consumer_stale",
+           "last_read_age_sec": 15.1 | null}
+          タスクは生きているが、consumer が 10 秒より長く進んでいない、またはまだ一度も読めていない
+          （Redis 不通やグループの消失など。起動直後の最初の読み取りが返るまでもここに入る）
+      503 {"status": "degraded", "stream": "aibyss:events", "reason": "append_failing",
+           "last_read_age_sec": 0.8}
+          読めているが、append_event が失敗し続けている（DB に書けないなど）。
+          consumer が次に処理したイベントの append_event が返るまで残る（POST /events は数えない）
+
+    reason が複数当てはまるときは consumer_stopped > consumer_stale > append_failing の順で返す。
+    """
+    stream = _stream_key()
+
+    if not consumer_enabled():
+        return JSONResponse(status_code=200, content={"status": "disabled", "stream": stream})
+
+    # lifespan が置くタスク。lifespan を通らない起動では属性自体がない
+    consumer_task = getattr(request.app.state, "consumer_task", None)
+    age = consumer_progress_age_sec()
+
+    if consumer_task is None or consumer_task.done():
+        reason = "consumer_stopped"
+    elif age is None or age > CONSUMER_STALE_AFTER_SEC:
+        reason = "consumer_stale"
+    elif append_failing():
+        reason = "append_failing"
+    else:
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ok", "stream": stream, "last_read_age_sec": age},
+        )
+
+    return JSONResponse(
+        status_code=503,
+        content={"status": "degraded", "stream": stream, "reason": reason, "last_read_age_sec": age},
     )

@@ -2,8 +2,20 @@
 tests/test_api.py — HTTP エンドポイントの結合テスト
 """
 
+import asyncio
+import contextlib
 import copy
+import json
+import logging
+import os
+import sqlite3
+import stat
 import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import pytest
+import pytest_asyncio
 
 
 async def test_post_event_201(client, base_event):
@@ -688,3 +700,629 @@ async def test_retrieve_recent_search_mode_field(client, base_event):
     assert resp.status_code == 200
     body = resp.json()
     assert body.get("search_mode") == "recent"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# GET /health
+# ═══════════════════════════════════════════════════════════════════
+#
+# consumer のタスクと時計をテストから置く。lifespan を通さないので consume_loop は動かず、
+# Redis へは接続しない。時計を差し替えるので、sleep せずに「10 秒経った」状態を作れる。
+
+_HEALTH_NOW = 1000.0
+# 親シェルの REDIS_STREAM_KEY に左右されないよう、テストの値を立てて比べる
+_HEALTH_STREAM = "aibyss:events-health-test"
+
+
+@pytest.fixture
+def health_state(monkeypatch):
+    """consumer を動かす構成にして、タスクと最後の読み取りを置く関数を返す。
+
+    REDIS_URL は閉じたポートを指す文字列で、ここでは接続に使わない。
+    関数を呼ばなければ、タスクが起動せず一度も読めていない状態のままになる。
+    """
+    from coral_chronicle import bus
+    from coral_chronicle.main import app
+
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
+    monkeypatch.setattr(bus, "_monotonic", lambda: _HEALTH_NOW)
+    monkeypatch.setattr(bus, "_last_progress_at", None)
+    monkeypatch.setattr(bus, "_append_failures", 0)
+
+    def place(task: asyncio.Task, last_read_age: float | None) -> None:
+        """task を consumer として置き、last_read_age 秒前に読めたことにする（None は未読）。"""
+        monkeypatch.setattr(app.state, "consumer_task", task, raising=False)
+        if last_read_age is not None:
+            monkeypatch.setattr(bus, "_last_progress_at", _HEALTH_NOW - last_read_age)
+
+    return place
+
+
+@pytest_asyncio.fixture
+async def alive_consumer_task():
+    """生きている consumer の代役。cancel されるまで待ち続ける。"""
+    task = asyncio.create_task(asyncio.Event().wait())
+    yield task
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def _finished_task(exc: Exception | None) -> asyncio.Task:
+    """終了済みのタスクを返す。exc を渡すと、その例外で落ちたタスクになる。"""
+
+    async def body() -> None:
+        if exc is not None:
+            raise exc
+
+    task = asyncio.create_task(body())
+    await asyncio.wait([task])
+    if exc is not None:
+        task.exception()  # 取り出し済みにして、GC 時の "never retrieved" 警告を防ぐ
+    return task
+
+
+async def test_health_disabled_when_redis_url_empty(client, monkeypatch):
+    """REDIS_URL が空なら consumer を動かさない構成なので、タスクがなくても 200 disabled。"""
+    # conftest が REDIS_URL を空にしている
+    monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "disabled", "stream": _HEALTH_STREAM}
+
+
+async def test_health_reports_default_stream_when_key_is_unset(client, monkeypatch):
+    """REDIS_STREAM_KEY がなければ、consumer が読む既定のストリーム名を返す。"""
+    monkeypatch.delenv("REDIS_STREAM_KEY", raising=False)
+
+    resp = await client.get("/health")
+
+    assert resp.json()["stream"] == "aibyss:events"
+
+
+async def test_health_ok_when_task_alive_and_read_is_fresh(
+    client, health_state, alive_consumer_task
+):
+    """タスクが生きていて読み取りが新しければ 200 ok と経過秒数を返す。"""
+    health_state(alive_consumer_task, last_read_age=3.5)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "stream": _HEALTH_STREAM, "last_read_age_sec": 3.5}
+
+
+async def test_health_ok_at_exactly_stale_limit(client, health_state, alive_consumer_task):
+    """ちょうど 10 秒はまだ ok（10 秒を超えたら古いとみなす）。"""
+    health_state(alive_consumer_task, last_read_age=10.0)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "stream": _HEALTH_STREAM, "last_read_age_sec": 10.0}
+
+
+async def test_health_503_when_task_alive_but_read_is_stale(
+    client, health_state, alive_consumer_task
+):
+    """タスクが生きていても Redis 不通で読めなければ（時刻が古ければ）503 consumer_stale。"""
+    health_state(alive_consumer_task, last_read_age=10.5)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "stream": _HEALTH_STREAM,
+        "reason": "consumer_stale",
+        "last_read_age_sec": 10.5,
+    }
+
+
+async def test_health_503_when_task_alive_but_never_read(
+    client, health_state, alive_consumer_task
+):
+    """一度も読めていなければ 503 consumer_stale で、経過秒数は null。"""
+    health_state(alive_consumer_task, last_read_age=None)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "stream": _HEALTH_STREAM,
+        "reason": "consumer_stale",
+        "last_read_age_sec": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [pytest.param(None, id="returned"), pytest.param(RuntimeError("simulated"), id="crashed")],
+)
+async def test_health_503_when_task_finished(client, health_state, exc):
+    """タスクが終わっていれば、読み取りが新しくても 503 consumer_stopped。
+
+    鮮度だけを見ると、落ちた直後の 10 秒間は ok と答えてしまう。
+    """
+    health_state(await _finished_task(exc), last_read_age=1.0)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "stream": _HEALTH_STREAM,
+        "reason": "consumer_stopped",
+        "last_read_age_sec": 1.0,
+    }
+
+
+async def test_health_503_when_task_never_started(client, health_state):
+    """タスクが一度も起動していなければ 503 consumer_stopped で、経過秒数は null。"""
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "stream": _HEALTH_STREAM,
+        "reason": "consumer_stopped",
+        "last_read_age_sec": None,
+    }
+
+
+async def test_health_503_when_append_keeps_failing(
+    client, health_state, alive_consumer_task, monkeypatch
+):
+    """読み取りが新しくても、append_event が失敗し続けていれば 503 append_failing。"""
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json() == {
+        "status": "degraded",
+        "stream": _HEALTH_STREAM,
+        "reason": "append_failing",
+        "last_read_age_sec": 1.0,
+    }
+
+
+async def test_health_ok_below_append_failing_threshold(
+    client, health_state, alive_consumer_task, monkeypatch
+):
+    """失敗がしきい値に届くまでは、一時的な揺れとみなして 200 のまま。"""
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER - 1)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+
+
+@pytest.mark.parametrize(
+    ("finished", "last_read_age", "reason"),
+    [
+        pytest.param(True, 1.0, "consumer_stopped", id="stopped_over_append_failing"),
+        pytest.param(True, 10.5, "consumer_stopped", id="stopped_over_stale"),
+        pytest.param(False, 10.5, "consumer_stale", id="stale_over_append_failing"),
+        pytest.param(False, None, "consumer_stale", id="never_read_over_append_failing"),
+    ],
+)
+async def test_health_reason_prefers_consumer_state_over_append_failing(
+    client, health_state, alive_consumer_task, monkeypatch, finished, last_read_age, reason
+):
+    """順序は consumer_stopped > consumer_stale > append_failing。
+
+    WHY: consumer が止まっているなら、書き込みの失敗を直しても記録は再開しない。
+    先に直すべき原因を reason で返す。
+    """
+    from coral_chronicle import bus
+
+    task = await _finished_task(None) if finished else alive_consumer_task
+    health_state(task, last_read_age=last_read_age)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER)
+
+    resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json()["reason"] == reason
+
+
+async def test_health_follows_append_failures_through_process_message(
+    client, health_state, alive_consumer_task, base_event
+):
+    """本物の _process_message が数えた失敗で 503 になり、consumer が次に処理した append が返るまで残る。
+
+    カウンタの置き場と /health のつなぎ込みが切れると、値を直接置く上のテストは緑のままになる。
+    """
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+
+    async def process_one(append: AsyncMock) -> None:
+        """append_event を append に差し替えて 1 件処理する。"""
+        with patch.object(bus, "append_event", new=append):
+            await bus._process_message(
+                client=AsyncMock(),
+                stream=_HEALTH_STREAM,
+                group="cg-c2",
+                consumer="test-consumer",
+                msg_id=b"1-0",
+                fields={b"event": json.dumps(base_event).encode("utf-8")},
+            )
+
+    for _ in range(3):
+        await process_one(AsyncMock(side_effect=OSError("disk full")))
+
+    resp_failing = await client.get("/health")
+    # 新着がないあいだは、失敗の原因が消えていても戻らない
+    resp_no_new_event = await client.get("/health")
+
+    await process_one(
+        AsyncMock(
+            return_value={
+                "inserted": True,
+                "event_id": base_event["event_id"],
+                "stream_id": base_event["stream_id"],
+                "stream_idx": 0,
+            }
+        )
+    )
+    resp_recovered = await client.get("/health")
+
+    assert resp_failing.status_code == 503
+    assert resp_failing.json()["reason"] == "append_failing"
+    assert resp_no_new_event.status_code == 503
+    assert resp_recovered.status_code == 200
+    assert resp_recovered.json()["status"] == "ok"
+
+
+async def test_post_event_does_not_clear_append_failing(
+    client, health_state, alive_consumer_task, readable_schema, monkeypatch, base_event
+):
+    """POST /events の成功では append_failing は消えない（README の説明どおり）。
+
+    WHY: 消すと、確かめるために正史へイベントを入れることを勧める形になる。consumer が書けることの証明でもない。
+    """
+    from coral_chronicle import bus
+
+    health_state(alive_consumer_task, last_read_age=1.0)
+    monkeypatch.setattr(bus, "_append_failures", bus.APPEND_FAILING_AFTER)
+
+    resp_post = await client.post("/events", json=base_event)
+    resp_health = await client.get("/health")
+
+    assert resp_post.status_code == 201
+    assert resp_health.status_code == 503
+    assert resp_health.json()["reason"] == "append_failing"
+
+
+async def test_health_does_not_say_stale_while_a_failing_append_is_retried(
+    client, health_state, alive_consumer_task, monkeypatch, base_event
+):
+    """保存が DB のロックで長引き、同じ 1 件を読み直し続けても、consumer_stale とは言わず append_failing を返す。
+
+    WHY: 失敗する append は 1 件に数秒かかり、その後も ack せずに同じ先頭を読み直す。読み取りの時刻だけを見ると
+    10 秒を超えて consumer_stale になり、案内に従って Redis を確かめることになるが、原因は DB。
+    本物の consume_loop を時計の差し替えで流して確かめる。
+    """
+    from coral_chronicle import bus
+    from coral_chronicle.db import WriteProbe
+
+    health_state(alive_consumer_task, last_read_age=None)
+    now = _HEALTH_NOW
+    monkeypatch.setattr(bus, "_monotonic", lambda: now)
+    # 読み直しの前の待ちは時計を進めないので、実際にも待たない
+    monkeypatch.setattr(bus, "_RETRY_INITIAL_SEC", 0.0)
+    monkeypatch.setattr(bus, "_RETRY_MAX_SEC", 0.0)
+
+    async def slow_failing_append(_event: dict) -> None:
+        nonlocal now
+        now += 8.0
+        raise OSError("database is locked")
+
+    async def probe_locked(*_args, **_kwargs):
+        # ロック中なので、5 回目でも「この 1 件の問題」とは決めつけない（隔離しない）
+        return WriteProbe("locked", OSError("database is locked"))
+
+    monkeypatch.setattr(bus, "probe_db_writable", probe_locked)
+
+    reasons: list[str] = []
+    fields = {b"event": json.dumps(base_event).encode("utf-8")}
+    messages = [(f"{index}-0".encode(), fields) for index in range(5)]
+    reads = 0
+
+    async def pending_batch(**_kwargs):
+        """ack していないので、読むたびに失敗した先頭からの同じ分が返る。2 回目からは、読む前の /health を控える。"""
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            body = (await client.get("/health")).json()
+            reasons.append(body.get("reason", body["status"]))
+        if reads > 6:
+            raise asyncio.CancelledError()
+        return [(_HEALTH_STREAM.encode(), messages)]
+
+    fake_client = AsyncMock()
+    fake_client.xreadgroup = pending_batch
+    fake_client.xautoclaim = AsyncMock(return_value=[b"0-0", [], []])
+    monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
+
+    with patch.object(bus, "append_event", new=slow_failing_append):
+        await bus.consume_loop()
+
+    # 失敗が 1 回、2 回のうちは ok、3 回目からは append_failing。8 秒ずつ進んでも stale にはならない
+    assert reasons == ["ok", "ok", "append_failing", "append_failing", "append_failing", "append_failing"]
+    # 失敗した分は ack しない（PEL に残して読み直す）
+    fake_client.xack.assert_not_awaited()
+
+
+@pytest.fixture
+def readable_schema(tmp_path, monkeypatch):
+    """lifespan の確認を通る小さなスキーマを置く。
+
+    WHY: このテストの関心は配線で、スキーマの中身ではない。aibyss-workspace が兄弟にない
+    clone でも同じ結果になるよう、実物のスキーマに頼らない。
+    """
+    from coral_chronicle import db
+
+    schema_file = tmp_path / "schema.json"
+    schema_file.write_text('{"type": "object"}', encoding="utf-8")
+    monkeypatch.setenv("AIBYSS_SCHEMA_PATH", str(schema_file))
+    # 読み直させる。読んだ小さなスキーマが他のテストへ残らないよう、monkeypatch に戻してもらう
+    monkeypatch.setattr(db, "_VALIDATOR", None)
+    monkeypatch.setattr(db, "_SCHEMA", None)
+
+
+async def test_health_follows_consume_loop_through_lifespan(client, monkeypatch, readable_schema):
+    """lifespan が起動した本物の consume_loop の読み取りで 200 になり、停止で 503 へ戻る。
+
+    タスクの登録や時刻の更新のつなぎ込みが切れると、上のテストは緑のまま実際の /health だけが
+    503 を返し続ける。Redis クライアントだけを偽物にして、起動から停止まで通しで確かめる。
+    """
+    from coral_chronicle import bus
+    from coral_chronicle.main import app, lifespan
+
+    second_read_started = asyncio.Event()
+    read_count = 0
+
+    async def fake_xreadgroup(**_kwargs):
+        nonlocal read_count
+        read_count += 1
+        if read_count == 1:
+            return []  # BLOCK がタイムアウトした空応答
+        second_read_started.set()
+        await asyncio.Event().wait()  # 2 回目は新着待ちのまま、lifespan の終了で cancel される
+
+    fake_client = AsyncMock()
+    fake_client.xreadgroup = fake_xreadgroup
+
+    monkeypatch.setenv("REDIS_URL", "redis://127.0.0.1:6")
+    monkeypatch.setenv("REDIS_STREAM_KEY", _HEALTH_STREAM)
+    monkeypatch.setattr(bus.aioredis, "from_url", lambda *_args, **_kwargs: fake_client)
+    monkeypatch.setattr(bus, "_last_progress_at", None)
+    # lifespan が置くタスクを、テストの後で消してもらうための登録
+    monkeypatch.setattr(app.state, "consumer_task", None, raising=False)
+    # setup_logging はルートロガーを書き換えるので、他のテストへ持ち越さない
+    monkeypatch.setattr("coral_chronicle.main.setup_logging", lambda: None)
+
+    async with lifespan(app):
+        await asyncio.wait_for(second_read_started.wait(), timeout=5)
+        resp_running = await client.get("/health")
+
+    resp_stopped = await client.get("/health")
+
+    assert resp_running.status_code == 200
+    assert resp_running.json()["status"] == "ok"
+    assert resp_running.json()["stream"] == _HEALTH_STREAM
+    assert resp_stopped.status_code == 503
+    assert resp_stopped.json()["reason"] == "consumer_stopped"
+    assert resp_stopped.json()["stream"] == _HEALTH_STREAM
+
+
+# ═══════════════════════════════════════════════════════════════════
+# lifespan: スキーマを読めない C2 は起動しない
+# ═══════════════════════════════════════════════════════════════════
+
+
+@pytest.fixture
+def stoppable_lifespan(monkeypatch):
+    """スキーマを読み直す状態で lifespan を流す準備をして、(app, lifespan) を返す。"""
+    from coral_chronicle import db
+    from coral_chronicle.main import app, lifespan
+
+    # キャッシュが残っていると読み直さないので空にする。テストの後は monkeypatch が元へ戻す
+    monkeypatch.setattr(db, "_VALIDATOR", None)
+    monkeypatch.setattr(db, "_SCHEMA", None)
+    # 起動しなかったことを確かめる目印。テストの後で元へ戻してもらう登録も兼ねる
+    monkeypatch.setattr(app.state, "consumer_task", None, raising=False)
+    # setup_logging はルートロガーを書き換えるので、他のテストへ持ち越さない
+    monkeypatch.setattr("coral_chronicle.main.setup_logging", lambda: None)
+    return app, lifespan
+
+
+async def _assert_lifespan_refuses_to_start(app, lifespan) -> None:
+    """lifespan が案内付きのエラーで止まり、DB も consumer も起動していないことを確かめる。"""
+    with pytest.raises(RuntimeError, match="AIBYSS_SCHEMA_PATH"):
+        async with lifespan(app):
+            pytest.fail("スキーマが読めないのに起動した")
+
+    assert app.state.consumer_task is None
+    assert not Path(os.environ["C2_DB_PATH"]).exists()
+
+
+@pytest.mark.parametrize(
+    "schema_text",
+    [
+        pytest.param(None, id="file_missing"),
+        pytest.param("{not json", id="broken_json"),
+        pytest.param('{"type": 123}', id="invalid_schema"),
+    ],
+)
+async def test_lifespan_stops_when_schema_is_unreadable(
+    stoppable_lifespan, monkeypatch, tmp_path, schema_text
+):
+    """指定のスキーマを読めなければ、init_db の前に止まる（全件を捨てながら 200 を返さない）。"""
+    schema_file = tmp_path / "schema.json"
+    if schema_text is not None:
+        schema_file.write_text(schema_text, encoding="utf-8")
+    monkeypatch.setenv("AIBYSS_SCHEMA_PATH", str(schema_file))
+
+    await _assert_lifespan_refuses_to_start(*stoppable_lifespan)
+
+
+async def test_lifespan_stops_when_workspace_is_not_a_sibling(
+    stoppable_lifespan, monkeypatch, tmp_path
+):
+    """AIBYSS_SCHEMA_PATH がなく兄弟に aibyss-workspace もない clone でも、案内付きで止まる。"""
+    from coral_chronicle import db
+
+    monkeypatch.delenv("AIBYSS_SCHEMA_PATH", raising=False)
+    # 探索の起点を一時ディレクトリの下へ移す（parents[3] が tmp_path になる）
+    monkeypatch.setattr(db, "__file__", str(tmp_path / "repo" / "src" / "pkg" / "db.py"))
+
+    await _assert_lifespan_refuses_to_start(*stoppable_lifespan)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# lifespan: 書けない DB の C2 は起動しない
+# ═══════════════════════════════════════════════════════════════════
+
+
+@pytest_asyncio.fixture
+async def existing_db(stoppable_lifespan, readable_schema) -> Path:
+    """スキーマを読める状態で、C2_DB_PATH に init_db 済みの DB を置いて、そのパスを返す。"""
+    from coral_chronicle.db import init_db
+
+    await init_db()
+    return Path(os.environ["C2_DB_PATH"])
+
+
+@pytest.fixture
+def read_only_db(existing_db):
+    """existing_db に読み取り専用の属性を立てて返す。テストの後は掃除で消せるように戻す。"""
+    existing_db.chmod(stat.S_IREAD)
+    if os.access(existing_db, os.W_OK):
+        existing_db.chmod(stat.S_IWRITE | stat.S_IREAD)
+        pytest.skip("読み取り専用の属性が効かない環境（root など）")
+    yield existing_db
+    existing_db.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+async def test_lifespan_stops_when_db_is_read_only(stoppable_lifespan, read_only_db):
+    """読み取り専用の DB は動き出す前に止める。
+
+    WHY: init_db は既存のテーブルに書かないので通る。動かすと 200 ok のまま次の 3 件を ack で失い、連続失敗の数は
+    プロセスの中にしかないので、再起動すると原因が残ったまま 200 へ戻る。
+    """
+    app, lifespan = stoppable_lifespan
+    before = read_only_db.read_bytes()
+
+    with pytest.raises(RuntimeError, match="読み取り専用") as excinfo:
+        async with lifespan(app):
+            pytest.fail("読み取り専用の DB で起動した")
+
+    assert str(read_only_db) in str(excinfo.value)
+    assert app.state.consumer_task is None
+    assert read_only_db.read_bytes() == before
+
+
+async def test_lifespan_starts_with_a_writable_db_and_does_not_change_it(stoppable_lifespan, existing_db):
+    """書ける DB は起動する。確かめる文は 0 行の更新なので、ファイルは変えない。"""
+    app, lifespan = stoppable_lifespan
+    before = existing_db.read_bytes()
+
+    async with lifespan(app):
+        assert app.state.consumer_task is not None
+
+    assert existing_db.read_bytes() == before
+
+
+async def test_lifespan_creates_a_new_db_and_starts(stoppable_lifespan, readable_schema):
+    """DB がまだない最初の起動は、作ってから確かめるので止まらない。"""
+    app, lifespan = stoppable_lifespan
+
+    async with lifespan(app):
+        assert app.state.consumer_task is not None
+
+    assert Path(os.environ["C2_DB_PATH"]).exists()
+
+
+async def test_lifespan_starts_with_a_warning_when_db_is_locked(stoppable_lifespan, existing_db, caplog):
+    """ロック中は止めず、警告だけ出す。別プロセスの保守などで一時的なことがあり、続けば append_failing が知らせる。"""
+    app, lifespan = stoppable_lifespan
+    holder = sqlite3.connect(existing_db, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        with caplog.at_level(logging.WARNING, logger="coral_chronicle.main"):
+            async with lifespan(app):
+                assert app.state.consumer_task is not None
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+
+    assert "ロック" in caplog.text
+    assert str(existing_db) in caplog.text
+
+
+async def test_lifespan_stops_when_db_path_is_empty(stoppable_lifespan, readable_schema, monkeypatch):
+    """C2_DB_PATH= は接続ごとに別の一時 DB になり、全イベントの記録に失敗する。これも動き出す前に止める。"""
+    app, lifespan = stoppable_lifespan
+    monkeypatch.setenv("C2_DB_PATH", "")
+
+    with pytest.raises(RuntimeError, match="DB に書けない"):
+        async with lifespan(app):
+            pytest.fail("空の C2_DB_PATH で起動した")
+
+    assert app.state.consumer_task is None
+
+
+async def test_shutdown_stops_the_deriver_even_when_the_consumer_crashed(
+    stoppable_lifespan, readable_schema, monkeypatch, caplog
+):
+    """consumer が例外で終わっていても、終了時に deriver を止め、終了処理そのものは失敗させない。
+
+    WHY: consumer の例外を await で受けたところで終了処理が抜けると、deriver の cancel が飛ばされ、
+    uvicorn に Application shutdown failed が出る。consumer が終わったこと自体は、その時点で critical のログに残す。
+    """
+    import coral_chronicle.embedder as embedder_module
+    import coral_chronicle.main as main_module
+
+    app, lifespan = stoppable_lifespan
+
+    async def crashing_consumer():
+        raise RuntimeError("injected: consumer crashed")
+
+    deriver_cancelled = asyncio.Event()
+
+    async def endless_deriver():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            deriver_cancelled.set()
+            raise
+
+    monkeypatch.setattr(main_module, "consume_loop", crashing_consumer)
+    monkeypatch.setattr(embedder_module, "deriver_loop", endless_deriver)
+    monkeypatch.setenv("C2_EMBED_ENABLED", "true")
+
+    with caplog.at_level(logging.CRITICAL, logger="coral_chronicle.main"):
+        async with lifespan(app):
+            # consumer が先に終わるのを待つ
+            for _ in range(100):
+                if app.state.consumer_task.done():
+                    break
+                await asyncio.sleep(0.01)
+
+    assert deriver_cancelled.is_set(), "consumer の例外で deriver の cancel が飛ばされた"
+    assert any(record.levelno == logging.CRITICAL and "consumer" in record.getMessage().lower() for record in caplog.records)

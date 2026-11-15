@@ -30,6 +30,9 @@ def use_temp_db(tmp_path, monkeypatch):
     # /retrieve は自動的に LIKE fallback に降格する。
     # semantic 経路をテストするテストは monkeypatch.setattr で embed_batch_voyage を差し替える
     monkeypatch.setenv("VOYAGE_API_KEY", "")
+    # WHY: 既定のモデルを前提にするテストがある。親シェルに残った値 (run スクリプトは env ファイルを
+    #      プロセス環境へ読み込む) で正常なテストが赤くならないよう、既定へ戻す。
+    monkeypatch.delenv("C2_EMBEDDING_MODEL", raising=False)
     # Deriver もテスト中は自動起動させない (個別テストで手動制御)
     monkeypatch.setenv("C2_EMBED_ENABLED", "false")
     yield

@@ -5,20 +5,20 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
 提供する CLI。reindex.py と同じ env ロード順序（.env → .env.dev overlay）で
 動き、本番/開発プロファイルを切り替えられる。
 
-使い方:
+使い方（--env はサブコマンドの前に書く。後ろに書くと argparse が拒否する）:
     # バックアップ（オンライン可、C2 起動中でも安全）
     uv run python -m scripts.c2_db backup
-    uv run python -m scripts.c2_db backup --env .env.dev
+    uv run python -m scripts.c2_db --env .env.dev backup
     uv run python -m scripts.c2_db backup --no-embeddings   # 派生データ除外
     uv run python -m scripts.c2_db backup --output ./my-backups/
 
     # リストア（要 C2 停止、上書き前に自動退避）
     uv run python -m scripts.c2_db restore --from ./data/backups/c2_20260506_143000.db
-    uv run python -m scripts.c2_db restore --env .env.dev --from ./data/backups/c2-dev_20260506_143000.db
+    uv run python -m scripts.c2_db --env .env.dev restore --from ./data/backups/c2-dev_20260506_143000.db
 
     # 削除（archive + 再初期化、append-only 思想に忠実なデフォルト）
     uv run python -m scripts.c2_db delete                       # 確認後にアーカイブ
-    uv run python -m scripts.c2_db delete --env .env.dev --yes  # 自動承認
+    uv run python -m scripts.c2_db --env .env.dev delete --yes  # 自動承認
 
     # 削除（真の DELETE 文発行、append-only 違反のため明示 opt-in）
     uv run python -m scripts.c2_db delete --hard-delete --before 2026-04-01 --dry-run
@@ -32,7 +32,8 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
 
     2. --hard-delete モードは append-only 違反だが、運用上必要な場面（個人情報除去、
        ストレージ縮小、テストデータ整理）のために提供する。明示的な opt-in が必要で、
-       確認プロンプトと dry-run を必須化する。
+       確認プロンプトを必須にする（--dry-run は任意）。--yes で飛ばせるのはフィルタつきの
+       確認だけで、フィルタなしの全削除は --yes でも DELETE ALL の入力を求める。
 
     3. embeddings / raw_events_vec は派生データなので、--no-embeddings で
        バックアップから除外できる。リストア後は scripts/reindex.py --force で
@@ -43,7 +44,18 @@ A.I.byss Coral Chronicle の DB（c2.db / c2-dev.db）に対するメンテナ�
 
 前提:
     - restore / delete は C2 サービスが停止していること（ポート listening でチェック）
-    - .env (本番プロファイル) または .env.dev (開発プロファイル) が存在すること
+    - restore / delete は --env の env ファイル（既定 .env、開発は .env.dev）が存在すること。
+      なければ exit 1 で止まる。backup は読むだけなので警告のみで進む
+    - --env が .env 以外の restore / delete は、そのファイルの C2_DB_PATH が本番と別の DB を
+      指して効いていること。次のどれかなら exit 1 で止まり、エラーに実際の宛先を出す:
+        - C2_DB_PATH が空か無い（空ファイル、キーなし、コメントアウト、1 行目の BOM。
+          BOM は python-dotenv 1.2.3 以前だけ。1.2.4 以降は BOM を外して読むのでキーが効く）
+        - 読み込んだ後の宛先がその値と違う（PYTHON_DOTENV_DISABLED など）
+        - .env の値か既定の ./data/c2.db と同じパスを指す（.env の写しなど）
+    - --env が .env のときは backup も含めて、宛先とポートが .env のとおりであること（行がなければ
+      既定の ./data/c2.db と 8100）。シェルに残った値が .env に勝つので（run_dev.ps1 のあとなど）、
+      違えば何も触らず exit 1 で止まり、エラーに実際の宛先とシェルの変数を外す案内を出す。
+      本番を触るときは --env .env を指定し、別の DB を触るときは --env に別のファイルを渡す
     - python-dotenv が依存に含まれていること（reindex.py と同じ）
 """
 
@@ -57,12 +69,19 @@ import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 # NOTE: env ロードは _bootstrap_env() で main() 冒頭に行う。
 # coral_chronicle 系の import は env を見た後に遅延 import する関数があるため、
 # トップレベルでは最小限の標準ライブラリだけ import する。
 
 REPO_ROOT = Path(__file__).parent.parent.resolve()
+
+# C2_DB_PATH がないときの DB。本番の既定の置き場所でもある。
+DEFAULT_DB_PATH = "./data/c2.db"
+
+# C2_API_PORT がないときのポート。本番の既定でもある。
+DEFAULT_PORT = "8100"
 
 
 # ──────────────────────────────────────────────────────────────
@@ -82,18 +101,27 @@ def _is_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.5)
         s.close()
 
 
-def _resolve_db_path() -> Path:
-    """env から C2_DB_PATH を解決し、相対パスならリポルート基準で絶対化する。"""
-    db_path_str = os.environ.get("C2_DB_PATH", "./data/c2.db")
-    db_path = Path(db_path_str)
+def _absolute_db_path(value: str) -> Path:
+    """C2_DB_PATH の値を絶対パスへ解決する。相対パスはリポルート基準。"""
+    db_path = Path(value)
     if not db_path.is_absolute():
         db_path = (REPO_ROOT / db_path).resolve()
     return db_path
 
 
+def _resolve_db_path() -> Path:
+    """env から C2_DB_PATH を解決し、相対パスならリポルート基準で絶対化する。"""
+    return _absolute_db_path(os.environ.get("C2_DB_PATH", DEFAULT_DB_PATH))
+
+
+def _port_value() -> str:
+    """env の C2_API_PORT を文字列で返す。未設定か空なら 8100 (本番)。run スクリプトと同じ読み方。"""
+    return os.environ.get("C2_API_PORT", "").strip() or DEFAULT_PORT
+
+
 def _resolve_port() -> int:
-    """env から C2_API_PORT を解決する。未設定なら 8100 (本番)。"""
-    return int(os.environ.get("C2_API_PORT", "8100"))
+    """env から C2_API_PORT を解決する。未設定か空なら 8100 (本番)。"""
+    return int(_port_value())
 
 
 def _safety_check_service_stopped(port: int) -> int:
@@ -138,6 +166,69 @@ def _online_copy(src_path: Path, dst_path: Path) -> None:
         src_conn.close()
 
 
+# sqlite-vec を読み込めないときに出る例外。ImportError はパッケージがない、AttributeError は拡張の読み込みに
+# 対応しない Python、sqlite3.Error は読み込みの失敗か、DB として開けないとき。
+_VEC_LOAD_ERRORS = (ImportError, AttributeError, sqlite3.Error)
+
+
+def _connect_with_vec(db_path: Path) -> sqlite3.Connection:
+    """DB を開き、raw_events_vec があれば sqlite-vec を読み込んだ接続を返す。
+
+    WHY: raw_events_vec は vec0 の仮想テーブルなので、拡張を読み込んでいない接続では DELETE も DROP も
+    no such module: vec0 で失敗する。テーブルがない DB（sqlite-vec を使えない環境で作った DB）は拡張が要らないので、
+    読み込めなくても止めない。
+
+    Args:
+        db_path: 開く DB。
+
+    Returns:
+        呼び出し側が閉じる接続。
+
+    Raises:
+        ImportError, AttributeError, sqlite3.Error: テーブルがあるのに拡張を読み込めないとき、または DB として開けないとき。
+    """
+    conn = sqlite3.connect(str(db_path))
+    try:
+        has_vec_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'raw_events_vec'"
+        ).fetchone()
+        if has_vec_table:
+            import sqlite_vec
+
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            # 拡張の読み込みは使い終わったら閉じる（db.py の _ensure_vec_extension と同じ）
+            conn.enable_load_extension(False)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _strip_embeddings(db_path: Path) -> None:
+    """DB の写しから派生データを取り除いて軽量化する。
+
+    raw_events_vec (vec0 仮想テーブル) は派生情報なので DROP しても安全。
+    必要なら scripts/reindex.py --force で再生成可能。
+
+    Args:
+        db_path: 書き換えてよい写し。
+
+    Raises:
+        ImportError, AttributeError, sqlite3.Error: _connect_with_vec と同じ。取り除く文の失敗も sqlite3.Error で出る。
+    """
+    conn = _connect_with_vec(db_path)
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM embeddings")
+        # raw_events_vec が存在しないこともあるので IF EXISTS
+        cur.execute("DROP TABLE IF EXISTS raw_events_vec")
+        conn.commit()
+        cur.execute("VACUUM")  # ファイルサイズを切り詰める
+    finally:
+        conn.close()
+
+
 def _delete_db_sidecars(db_path: Path) -> None:
     """DB ファイルに付随する WAL / SHM / journal ファイルがあれば削除する。
 
@@ -174,23 +265,26 @@ def cmd_backup(args: argparse.Namespace) -> int:
     print(f"[c2-db] Backing up: {src_path} ({_format_size(src_path)})")
     print(f"[c2-db]      → {dst_path}")
 
-    _online_copy(src_path, dst_path)
-
     if args.no_embeddings:
-        # 派生データを削除して軽量化。
-        # raw_events_vec (vec0 仮想テーブル) は派生情報なので DROP しても安全。
-        # 必要なら scripts/reindex.py --force で再生成可能。
-        conn = sqlite3.connect(str(dst_path))
+        # WHY: 途中で失敗したときに、名前は軽量版なのに中身は全部入りのファイルを残さない。
+        #      一時名で取り除いてから本来の名前へ変え、失敗したら一時ファイルを消す。
+        tmp_path = dst_path.with_name(f"{dst_path.name}.tmp")
         try:
-            cur = conn.cursor()
-            cur.execute("DELETE FROM embeddings")
-            # raw_events_vec が存在しないこともあるので IF EXISTS
-            cur.execute("DROP TABLE IF EXISTS raw_events_vec")
-            conn.commit()
-            cur.execute("VACUUM")  # ファイルサイズを切り詰める
+            _online_copy(src_path, tmp_path)
+            _strip_embeddings(tmp_path)
+            os.replace(tmp_path, dst_path)
+        except (*_VEC_LOAD_ERRORS, OSError) as exc:
+            print(
+                f"[c2-db] ERROR: could not strip embeddings, so no backup was written: {exc}",
+                file=sys.stderr,
+            )
+            return 1
         finally:
-            conn.close()
+            tmp_path.unlink(missing_ok=True)
+            _delete_db_sidecars(tmp_path)
         print("[c2-db] Stripped embeddings + raw_events_vec (use reindex.py to regenerate)")
+    else:
+        _online_copy(src_path, dst_path)
 
     print(f"[c2-db] OK: backed up to {dst_path} ({_format_size(dst_path)})")
     return 0
@@ -203,9 +297,15 @@ def cmd_restore(args: argparse.Namespace) -> int:
     """バックアップから DB を復元する。
 
     安全装置:
-      1. C2 サービス起動中なら拒否（ポート listening でチェック）
-      2. 既存 DB が存在する場合、上書き前に自動退避（--no-safety-backup で無効化）
-      3. リストア後に PRAGMA integrity_check を実行
+      1. 宛先に触る前に --from を確かめる（宛先そのものでないこと、読み取り専用で開いて壊れていないこと）
+      2. C2 サービス起動中なら拒否（ポート listening でチェック）
+      3. 確認プロンプト（--yes で飛ばせる）
+      4. 宛先の隣の一時ファイルへ写し、PRAGMA integrity_check で確かめる。途中で失敗しても宛先は元のまま
+      5. 既存 DB が存在する場合、置き換える前に自動退避（--no-safety-backup で無効化）
+      6. os.replace で一度に置き換える
+
+    Returns:
+        終了コード（0=完了か確認で中止、1=失敗か停止。1 のとき宛先は元のまま）。
     """
     src_path = Path(args.source).resolve()
     if not src_path.exists():
@@ -217,21 +317,25 @@ def cmd_restore(args: argparse.Namespace) -> int:
     dst_path = _resolve_db_path()
     port = _resolve_port()
 
-    # 1. サービス停止チェック
+    # 1. --from の確認
+    # WHY: 宛先を消してから読むと、使えない控えを渡したときに宛先が 0 バイトで残り、起動すると空の DB へ追記が始まる。
+    #      宛先そのものを渡すと、写しが終わらないまま固まる。
+    if _same_db_file(src_path, dst_path):
+        print(f"[c2-db] ERROR: --from is the same file as the target: {dst_path}", file=sys.stderr)
+        print("[c2-db]        Pass a file from data/backups/. Nothing was changed.", file=sys.stderr)
+        return 1
+    problem = _db_file_problem(src_path)
+    if problem is not None:
+        print(f"[c2-db] ERROR: Cannot restore from {src_path}: {problem}", file=sys.stderr)
+        print("[c2-db]        Nothing was changed.", file=sys.stderr)
+        return 1
+
+    # 2. サービス停止チェック
     rc = _safety_check_service_stopped(port)
     if rc != 0:
         return rc
 
-    # 2. 既存 DB の自動退避
-    if dst_path.exists() and not args.no_safety_backup:
-        safety_dir = REPO_ROOT / "data" / "backups"
-        safety_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safety_path = safety_dir / f"{dst_path.stem}_pre_restore_{timestamp}.db"
-        print(f"[c2-db] Pre-restore safety backup: {safety_path}")
-        _online_copy(dst_path, safety_path)
-
-    # 確認プロンプト
+    # 3. 確認プロンプト
     if not args.yes:
         print(f"[c2-db] CONFIRM: Restore {src_path}")
         print(f"[c2-db]          → {dst_path}")
@@ -240,27 +344,101 @@ def cmd_restore(args: argparse.Namespace) -> int:
             print("[c2-db] CANCELLED")
             return 0
 
-    # 3. リストア（既存 DB を削除してから上書き）
-    if dst_path.exists():
-        dst_path.unlink()
-    _delete_db_sidecars(dst_path)
-
-    _online_copy(src_path, dst_path)
-
-    # 4. 整合性チェック
-    conn = sqlite3.connect(str(dst_path))
+    # 4. 一時ファイルへ写して確かめる
+    # WHY: 名前を .db で終えて、中断で残っても data/*.db の .gitignore に入るようにする。プロセス番号を入れるのは、
+    #      前回の中断の残りを --from に渡されたときに、その控えを一時ファイルと取り違えて消さないため。
+    tmp_path = dst_path.with_name(f"{dst_path.stem}.restoring-{os.getpid()}.db")
     try:
-        cur = conn.cursor()
-        cur.execute("PRAGMA integrity_check")
-        result = cur.fetchone()[0]
-        if result != "ok":
-            print(f"[c2-db] ERROR: Integrity check failed: {result}", file=sys.stderr)
+        _online_copy(src_path, tmp_path)
+        problem = _db_file_problem(tmp_path)
+        if problem is not None:
+            print(f"[c2-db] ERROR: The restored copy is broken: {problem}", file=sys.stderr)
+            print(f"[c2-db]        {dst_path} was left as it was.", file=sys.stderr)
             return 1
         print("[c2-db] integrity_check: ok")
+
+        # 5. 既存 DB の自動退避
+        if dst_path.exists() and not args.no_safety_backup:
+            rc = _safety_backup_before_restore(dst_path)
+            if rc != 0:
+                return rc
+
+        # 6. 置き換え（古いジャーナルを新しい DB の隣に残さない）
+        _delete_db_sidecars(dst_path)
+        os.replace(tmp_path, dst_path)
+    except (sqlite3.Error, OSError) as exc:
+        print(f"[c2-db] ERROR: Restore failed: {exc}", file=sys.stderr)
+        print(f"[c2-db]        {dst_path} was left as it was.", file=sys.stderr)
+        return 1
     finally:
-        conn.close()
+        tmp_path.unlink(missing_ok=True)
+        _delete_db_sidecars(tmp_path)
 
     print(f"[c2-db] OK: restored {src_path} → {dst_path} ({_format_size(dst_path)})")
+    return 0
+
+
+def _db_file_problem(db_path: Path) -> str | None:
+    """DB ファイルが復元に使えるかを読み取り専用で確かめ、問題があれば説明を返す。
+
+    WHY: 読み取り専用で開くので、確かめるだけで控えのファイルを変えない。init_db で作った実物の DB は
+    sqlite-vec の仮想テーブルを持つが、拡張を読み込まなくても integrity_check は ok を返す。
+
+    Args:
+        db_path: 確かめるファイル。
+
+    Returns:
+        問題の説明。問題がなければ None。
+    """
+    # WHY: Path.as_uri() は UNC パスを file://server/... にするが、SQLite は localhost 以外の authority を拒むので、
+    #      ネットワーク共有の控えを開けない。authority を空にして書く（ドライブのパスは file:///C:/... になる）。
+    posix_path = db_path.as_posix()
+    if not posix_path.startswith("/"):
+        posix_path = f"/{posix_path}"
+    uri = f"file://{quote(posix_path, safe='/:')}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            result = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            has_raw_events = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'raw_events'"
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        return str(exc)
+    if result != "ok":
+        return f"integrity_check failed: {result}"
+    if has_raw_events is None:
+        return "it has no raw_events table"
+    return None
+
+
+def _safety_backup_before_restore(dst_path: Path) -> int:
+    """置き換える前の宛先を data/backups/ へ退避する。
+
+    Args:
+        dst_path: 復元の宛先の DB。
+
+    Returns:
+        終了コード（0=退避した、1=退避できない）。
+    """
+    safety_dir = REPO_ROOT / "data" / "backups"
+    safety_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safety_path = safety_dir / f"{dst_path.stem}_pre_restore_{timestamp}.db"
+    print(f"[c2-db] Pre-restore safety backup: {safety_path}")
+    try:
+        _online_copy(dst_path, safety_path)
+    except sqlite3.Error as exc:
+        # 作りかけの退避を、使える退避と見誤らないように消す
+        safety_path.unlink(missing_ok=True)
+        print(f"[c2-db] ERROR: Could not back up the current DB first: {exc}", file=sys.stderr)
+        print(
+            "[c2-db]        If it is broken and you accept losing it, retry with --no-safety-backup.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -276,7 +454,34 @@ def cmd_delete(args: argparse.Namespace) -> int:
                            append-only 思想に最も忠実。
       - --hard-delete: 真の DELETE 文を発行。フィルタ可能（--before / --stream-id / --type）。
                        append-only 違反だが運用上の必要性に対応。
+
+    Returns:
+        終了コード（0=完了、1=失敗か停止、2=--hard-delete でしか効かないオプションを archive に指定した）。
     """
+    # WHY: --dry-run とフィルタは --hard-delete でしか効かない。黙って無視すると、--hard-delete を書き忘れた
+    #      --dry-run --yes が、何も変えないつもりのまま本当にアーカイブして DB を空にする。
+    if not args.hard_delete:
+        given = [
+            flag
+            for flag, is_given in (
+                ("--dry-run", args.dry_run),
+                ("--before", args.before is not None),
+                ("--stream-id", args.stream_id is not None),
+                ("--type", args.event_type is not None),
+            )
+            if is_given
+        ]
+        if given:
+            print(
+                f"[c2-db] ERROR: {', '.join(given)} only work with --hard-delete. Nothing was changed.",
+                file=sys.stderr,
+            )
+            print(
+                "[c2-db]        Add --hard-delete to use them, or remove them to archive the whole DB.",
+                file=sys.stderr,
+            )
+            return 2
+
     db_path = _resolve_db_path()
     port = _resolve_port()
 
@@ -287,18 +492,7 @@ def cmd_delete(args: argparse.Namespace) -> int:
 
     if args.hard_delete:
         return _do_hard_delete(db_path, args)
-    else:
-        # archive モードでフィルタ系オプションが指定されていたら警告
-        if args.before or args.stream_id or args.event_type:
-            print(
-                "[c2-db] WARN: --before / --stream-id / --type are ignored in archive mode.",
-                file=sys.stderr,
-            )
-            print(
-                "[c2-db]       Use --hard-delete to apply filters.",
-                file=sys.stderr,
-            )
-        return _do_archive_and_init(db_path, args)
+    return _do_archive_and_init(db_path, args)
 
 
 def _do_archive_and_init(db_path: Path, args: argparse.Namespace) -> int:
@@ -333,8 +527,10 @@ def _do_archive_and_init(db_path: Path, args: argparse.Namespace) -> int:
     # NOTE: init_db() は async なので asyncio.run で実行。
     # 遅延 import: env ロード後に実行することで、get_embedding_dim() 等の
     # env 参照関数が正しく動く。
+    # WHY: 解決済みのパスを渡す。省くと init_db は相対の C2_DB_PATH を作業ディレクトリ基準で開くので、
+    #      退避したのと別の場所に空の DB ができ、下の行が嘘になる。
     from coral_chronicle.db import init_db
-    asyncio.run(init_db())
+    asyncio.run(init_db(str(db_path)))
     print(f"[c2-db] OK: Initialized empty DB at {db_path}")
     return 0
 
@@ -342,9 +538,10 @@ def _do_archive_and_init(db_path: Path, args: argparse.Namespace) -> int:
 def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
     """真の DELETE 文を発行する（append-only 違反、確認必須）。
 
-    削除順序: raw_events_vec → embeddings → raw_events
-        派生データ（vec / embeddings）を先に消すことで、外部参照の整合性を保つ。
-        単一トランザクション内で実行し、途中で失敗したら全ロールバック。
+    削除順序: embeddings → raw_events_vec → raw_events
+        派生データ（embeddings / vec）を先に消すことで、外部参照の整合性を保つ。
+        単一トランザクション内で実行し、途中で失敗したら全ロールバックして exit 1 で終わる。
+        raw_events_vec があるのに sqlite-vec を読み込めないときも、何も消さずに exit 1 で終わる。
     """
     if not db_path.exists():
         print(f"[c2-db] ERROR: DB does not exist: {db_path}", file=sys.stderr)
@@ -366,7 +563,16 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
     has_filter = bool(where_parts)
     where_clause = (" WHERE " + " AND ".join(where_parts)) if has_filter else ""
 
-    conn = sqlite3.connect(str(db_path))
+    try:
+        conn = _connect_with_vec(db_path)
+    except _VEC_LOAD_ERRORS as exc:
+        print(
+            f"[c2-db] ERROR: could not open the DB with sqlite-vec, so raw_events_vec cannot be changed: {exc}",
+            file=sys.stderr,
+        )
+        print("[c2-db]        Nothing was deleted.", file=sys.stderr)
+        return 1
+
     try:
         cur = conn.cursor()
 
@@ -398,16 +604,27 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
             return 0
 
         # 確認プロンプト
-        if not args.yes:
+        # WHY: --yes が飛ばすのはフィルタつきの確認だけ。全削除は --stream-id などの書き忘れでも起き、退避なしで
+        #      正史が消えるので、--yes を付けても入力を求める。
+        if not has_filter or not args.yes:
             print()
             print("[c2-db] WARNING: This violates the append-only invariant on raw_events.")
             print("[c2-db]          Consider archive mode (default, no --hard-delete) instead.")
             if not has_filter:
                 # 全削除はさらに強い確認
-                ans = input(
-                    f"[c2-db]          Type 'DELETE ALL' to PERMANENTLY delete all "
-                    f"{target_count} record(s): "
-                ).strip()
+                try:
+                    ans = input(
+                        f"[c2-db]          Type 'DELETE ALL' to PERMANENTLY delete all "
+                        f"{target_count} record(s): "
+                    ).strip()
+                except EOFError:
+                    # --yes で流す自動化には標準入力がないことがある。答えがないので消さない
+                    print(
+                        "[c2-db] ERROR: deleting all records needs the input 'DELETE ALL', "
+                        "even with --yes. Nothing was deleted.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 if ans != "DELETE ALL":
                     print("[c2-db] CANCELLED")
                     return 0
@@ -443,8 +660,9 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
                 )
                 embeddings_deleted += cur.rowcount
 
-                # raw_events_vec は仮想テーブル。sqlite-vec が未ロードなら存在しない
-                # こともあるので OperationalError は握り潰す。
+                # raw_events_vec は仮想テーブル。sqlite-vec を使えない環境で作った DB にはない。
+                # WHY: 無視するのは「テーブルがない」だけ。no such module などを握りつぶすと、消したはずの
+                #      発話のベクトルが残ったまま OK で終わる。それ以外は外へ投げて全部戻す。
                 try:
                     cur.execute(
                         f"DELETE FROM raw_events_vec WHERE event_id IN ({placeholders})",
@@ -452,7 +670,8 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
                     )
                     vec_deleted += cur.rowcount
                 except sqlite3.OperationalError as exc:
-                    # "no such table: raw_events_vec" 系は無視
+                    if "no such table" not in str(exc):
+                        raise
                     print(
                         f"[c2-db] NOTE: raw_events_vec skip ({exc})",
                         file=sys.stderr,
@@ -472,6 +691,9 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
         print(f"[c2-db]   embeddings     deleted: {embeddings_deleted}")
         print(f"[c2-db]   raw_events_vec deleted: {vec_deleted}")
         print("[c2-db] HINT: Run sqlite VACUUM to reclaim space if needed.")
+    except sqlite3.Error as exc:
+        print(f"[c2-db] ERROR: hard delete failed. Nothing was deleted: {exc}", file=sys.stderr)
+        return 1
     finally:
         conn.close()
 
@@ -481,12 +703,229 @@ def _do_hard_delete(db_path: Path, args: argparse.Namespace) -> int:
 # ──────────────────────────────────────────────────────────────
 # env bootstrap (reindex.py と同じパターン)
 # ──────────────────────────────────────────────────────────────
+def _resolve_env_path(env_file: str) -> Path:
+    """--env の値を絶対パスへ解決する。相対パスはリポルート基準。"""
+    env_path = Path(env_file)
+    if not env_path.is_absolute():
+        env_path = REPO_ROOT / env_path
+    return env_path.resolve()
+
+
+def _require_env_file(env_file: str, command: str) -> int:
+    """書き換え系の操作の前に、指定の env ファイルがあることを確かめる。
+
+    WHY: ファイルがないまま進むと C2_DB_PATH が .env の値か既定値のまま、つまり本番 DB を
+    指したままになる。dev のつもりの restore / delete が本番を上書きする窓を閉じる。
+
+    Args:
+        env_file: --env に渡された値（既定は .env）。
+        command: 実行しようとしているサブコマンド名（メッセージ用）。
+
+    Returns:
+        終了コード（0=あり、1=なし）。
+    """
+    env_path = _resolve_env_path(env_file)
+    if env_path.is_file():
+        return 0
+    print(f"[c2-db] ERROR: env file not found: {env_path}", file=sys.stderr)
+    print(
+        f"[c2-db]        {command} stopped: without it, C2_DB_PATH may point at the production DB.",
+        file=sys.stderr,
+    )
+    print(
+        "[c2-db]        Create it from the matching .example file, or pass the right file with --env.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _comparable_db_path(db_path: str | Path) -> str:
+    """C2_DB_PATH の値を、同じ場所なら同じ文字列になる形へ直す。
+
+    WHY: 文字列のまま比べると、相対と絶対、.. を含む書き方、Windows の大文字小文字や区切り文字の
+    違いで、同じ DB を別物と見誤る。相対パスは _resolve_db_path と同じくリポルート基準で解決する。
+
+    Args:
+        db_path: C2_DB_PATH の値、または解決済みのパス。
+
+    Returns:
+        比較専用の文字列（Windows では小文字になるので、表示には使わない）。
+    """
+    return os.path.normcase(os.path.realpath(REPO_ROOT / db_path))
+
+
+def _same_db_file(left: str | Path, right: str | Path) -> bool:
+    """2 つのパスが同じ DB を指すかを返す。相対パスはリポルート基準。
+
+    WHY: パスの比較だけではハードリンクを見抜けない。名前が違っても実体は同じなので、dev のつもりの --hard-delete が
+    本番を空にする。両方のファイルがあるときは実体でも比べる。
+
+    Args:
+        left: C2_DB_PATH の値、または解決済みのパス。
+        right: 同上。
+
+    Returns:
+        同じなら True。
+    """
+    if _comparable_db_path(left) == _comparable_db_path(right):
+        return True
+    try:
+        return os.path.samefile(REPO_ROOT / left, REPO_ROOT / right)
+    except OSError:
+        # どちらかのファイルがまだない。パスが違い実体もなければ、同じファイルではない
+        return False
+
+
+def _declared_value(env_path: Path, key: str) -> str:
+    """env ファイル自身に書かれた値を返す。空かキーがなければ空文字を返す。
+
+    Args:
+        env_path: 読む env ファイルの絶対パス。
+        key: 環境変数の名前。
+    """
+    # dotenv_values は os.environ を書き換えず、PYTHON_DOTENV_DISABLED にも左右されない。
+    # 実際に効いている値（os.environ）と比べる材料にできる。
+    from dotenv import dotenv_values
+
+    return (dotenv_values(env_path).get(key) or "").strip()
+
+
+def _declared_db_path(env_path: Path) -> str:
+    """env ファイル自身に書かれた C2_DB_PATH を返す。空かキーがなければ空文字を返す。
+
+    Args:
+        env_path: 読む env ファイルの絶対パス。
+    """
+    return _declared_value(env_path, "C2_DB_PATH")
+
+
+def _is_base_env(env_file: str) -> bool:
+    """--env の値がリポルートの .env を指すかを返す。"""
+    return _resolve_env_path(env_file) == (REPO_ROOT / ".env").resolve()
+
+
+def _require_base_env_applied(command: str) -> int:
+    """--env .env の操作の前に、実際の宛先とポートが .env のとおりかを確かめる。
+
+    WHY: .env は override=False で読むので、シェルに残った値が .env に勝つ。run_dev.ps1 はファイルの値をプロセス環境へ
+    入れたまま終わるので、同じシェルの「本番の控え」が dev の DB の写しになり、restore は本番を戻さず dev を上書きして、
+    どちらも exit 0 で OK と言う。ポートが違うと、停止の確認が別のポートを見る。
+    override=True で読んでも、.env に行がなければ残った値を防げないので、読んだ後で比べて止める。
+    別の DB を触るときは --env に別のファイルを渡す。
+
+    Args:
+        command: 実行しようとしているサブコマンド名（メッセージ用）。
+
+    Returns:
+        終了コード（0=.env のとおり、1=止める）。
+    """
+    base_path = (REPO_ROOT / ".env").resolve()
+    expected_db = _declared_db_path(base_path) or DEFAULT_DB_PATH
+    expected_port = _declared_value(base_path, "C2_API_PORT") or DEFAULT_PORT
+    actual_db = _resolve_db_path()
+
+    # (変数の名前, .env が期待する値, 実際に使う値)
+    mismatches: list[tuple[str, str, str]] = []
+    if not _same_db_file(expected_db, actual_db):
+        mismatches.append(("C2_DB_PATH", str(_absolute_db_path(expected_db)), str(actual_db)))
+    if expected_port != _port_value():
+        mismatches.append(("C2_API_PORT", expected_port, _port_value()))
+    if not mismatches:
+        return 0
+
+    for name, expected, actual in mismatches:
+        print(
+            f"[c2-db] ERROR: {name} does not match .env: expected {expected}, but this run would use {actual}.",
+            file=sys.stderr,
+        )
+    print(f"[c2-db]        {command} stopped. Nothing was touched.", file=sys.stderr)
+    print(
+        "[c2-db]        A value left in this shell wins over .env (run_dev.ps1 leaves them). Clear it and retry:",
+        file=sys.stderr,
+    )
+    names = ", ".join(f"Env:{name}" for name, _expected, _actual in mismatches)
+    print(f"[c2-db]          Remove-Item {names}", file=sys.stderr)
+    print("[c2-db]        To operate on another DB, pass its env file with --env.", file=sys.stderr)
+    return 1
+
+
+def _require_isolated_db(env_file: str, command: str) -> int:
+    """書き換え系の操作の前に、--env のファイルが本当に分離された DB を指していることを確かめる。
+
+    WHY: ファイルがあるだけでは足りない。C2_DB_PATH が空かキーがなければ .env の値か既定値のまま、
+    つまり本番 DB を指す。.env の写しや PYTHON_DOTENV_DISABLED でも同じで、dev のつもりの
+    restore / delete が本番を書き換えてしまう。--hard-delete は元に戻せない。
+    --env .env は本番を明示した操作なので、ここでは確かめない（_require_base_env_applied が見る）。
+
+    Args:
+        env_file: --env に渡された値（既定は .env）。
+        command: 実行しようとしているサブコマンド名（メッセージ用）。
+
+    Returns:
+        終了コード（0=分離できている、または本番の明示、1=止める）。
+    """
+    if _is_base_env(env_file):
+        return 0
+
+    env_path = _resolve_env_path(env_file)
+    base_path = (REPO_ROOT / ".env").resolve()
+    declared = _declared_db_path(env_path)
+    actual = _resolve_db_path()
+    production_paths = [DEFAULT_DB_PATH]
+    if base_path.is_file():
+        base_value = _declared_db_path(base_path)
+        if base_value:
+            production_paths.append(base_value)
+
+    if not declared:
+        reason = (
+            f"{env_file} does not set C2_DB_PATH "
+            "(empty, commented out, or, with python-dotenv 1.2.3 or older, hidden by a BOM on the first line)."
+        )
+    elif _comparable_db_path(declared) != _comparable_db_path(actual):
+        reason = f"C2_DB_PATH from {env_file} was not applied (is PYTHON_DOTENV_DISABLED set?)."
+    elif any(_same_db_file(actual, path) for path in production_paths):
+        reason = f"{env_file} points at the production DB."
+    else:
+        return 0
+
+    print(f"[c2-db] ERROR: {reason}", file=sys.stderr)
+    print(f"[c2-db]        {command} would operate on: {actual}", file=sys.stderr)
+    print(
+        f"[c2-db]        {command} stopped. To operate on production, pass --env .env explicitly.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _report_env_load(loaded: bool, label: str, env_path: Path) -> None:
+    """env ファイルを読んだ結果を表示する。
+
+    WHY: load_dotenv は PYTHON_DOTENV_DISABLED が立っているときと中身が空のときに False を返す。
+    読めていないのに「読んだ」と出すと、宛先を調べるときの手がかりを誤らせる。
+
+    Args:
+        loaded: load_dotenv の戻り値。
+        label: 表示の区別（base / overlay）。
+        env_path: 読もうとしたファイル。
+    """
+    if loaded:
+        print(f"[c2-db] env loaded ({label}): {env_path}", file=sys.stderr)
+    else:
+        print(
+            f"[c2-db] warning: nothing loaded from {env_path} "
+            "(empty file, or PYTHON_DOTENV_DISABLED is set)",
+            file=sys.stderr,
+        )
+
+
 def _bootstrap_env(env_file: str) -> None:
     """.env (base) → 指定 env ファイル（あれば overlay）の順で読み込む。
 
-    プロセス環境変数で既に設定済みの値は上書きしない（shell 直指定を尊重）。
-    --env で base と異なるファイルを指定した場合のみ override=True で差分を反映。
-    reindex.py の _bootstrap_env と同じ挙動。
+    .env はプロセス環境変数で既に設定済みの値を上書きしない。--env で base と異なるファイルを指定した場合のみ
+    override=True で差分を反映する。読む順と優先は reindex.py の _bootstrap_env と同じ。
+    シェルに残った値が .env に勝ったまま本番の操作へ進まないよう、--env .env のときは main() が宛先を比べて止める
+    （_require_base_env_applied）。別の DB を触るときは --env に別のファイルを渡す。
     """
     try:
         from dotenv import load_dotenv
@@ -500,19 +939,13 @@ def _bootstrap_env(env_file: str) -> None:
 
     base_path = (REPO_ROOT / ".env").resolve()
     if base_path.is_file():
-        load_dotenv(base_path, override=False)
-        print(f"[c2-db] env loaded (base): {base_path}", file=sys.stderr)
+        _report_env_load(load_dotenv(base_path, override=False), "base", base_path)
 
-    target_path = Path(env_file)
-    if not target_path.is_absolute():
-        target_path = (REPO_ROOT / env_file).resolve()
-    else:
-        target_path = target_path.resolve()
+    target_path = _resolve_env_path(env_file)
 
     if target_path != base_path:
         if target_path.is_file():
-            load_dotenv(target_path, override=True)
-            print(f"[c2-db] env loaded (overlay): {target_path}", file=sys.stderr)
+            _report_env_load(load_dotenv(target_path, override=True), "overlay", target_path)
         else:
             print(
                 f"[c2-db] warning: env file not found: {target_path}",
@@ -532,7 +965,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--env",
         default=".env",
-        help="読み込む env ファイル（default: .env、dev なら --env .env.dev）",
+        help=(
+            "読み込む env ファイル（default: .env、dev なら --env .env.dev）。"
+            "restore / delete はこのファイルがないか、.env 以外で本番と別の DB を"
+            "指していなければ止まる。.env のときは backup も含めて、宛先とポートが"
+            " .env のとおりでなければ止まる"
+        ),
     )
 
     sub = parser.add_subparsers(
@@ -606,7 +1044,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_delete.add_argument(
         "--yes",
         action="store_true",
-        help="確認プロンプトをスキップ（自動化用）",
+        help="確認プロンプトをスキップ（自動化用）。--hard-delete の全削除は --yes でも DELETE ALL の入力を求める",
     )
 
     return parser
@@ -627,7 +1065,21 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    # 3. dispatch
+    # 3. 書き換え系は、env ファイルがないか、分離された DB を指していなければ止める
+    if args.command in ("restore", "delete"):
+        rc = _require_env_file(args.env, args.command) or _require_isolated_db(
+            args.env, args.command
+        )
+        if rc != 0:
+            return rc
+
+    # 4. --env .env は backup も含めて、シェルに残った値で別の宛先へ向いていないことを確かめる
+    if _is_base_env(args.env):
+        rc = _require_base_env_applied(args.command)
+        if rc != 0:
+            return rc
+
+    # 5. dispatch
     if args.command == "backup":
         return cmd_backup(args)
     elif args.command == "restore":
