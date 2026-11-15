@@ -223,6 +223,19 @@ def test_backup_runs_without_env_file(repo, capsys):
     assert "warning" in capsys.readouterr().err
 
 
+def _dotenv_strips_bom() -> bool:
+    """インストールされた python-dotenv が、BOM 付きの 1 行目のキーを読めるか。
+
+    1.2.3 以前は BOM をキー名の一部にしてしまい（C2_DB_PATH が効かない）、
+    1.2.4 以降は BOM を外して読む。c2_db の守り自体は、どちらの版でも同じに働く。
+    """
+    from io import StringIO
+
+    from dotenv import dotenv_values
+
+    return dotenv_values(stream=StringIO("﻿C2_TEST_KEY=1\n")).get("C2_TEST_KEY") == "1"
+
+
 # ─── env ファイルはあるが、分離された DB を指せていないとき ─────────────
 
 
@@ -236,8 +249,16 @@ def test_backup_runs_without_env_file(repo, capsys):
         pytest.param("C2_DB_PATH=\n", id="empty_value"),
         pytest.param('C2_DB_PATH="   "\n', id="blank_value"),
         pytest.param("C2_DB_PATH\n", id="no_equals"),
-        # python-dotenv は BOM をキーの一部として読むので、1 行目のキーは効かない
-        pytest.param("﻿C2_DB_PATH=./data/c2-dev.db\n", id="bom_on_first_line"),
+        # python-dotenv 1.2.3 以前は BOM をキーの一部として読むので、1 行目のキーは効かない。
+        # 1.2.4 以降は BOM を外して読む（キーが効く）ので、このケースは意味を失う。
+        pytest.param(
+            "﻿C2_DB_PATH=./data/c2-dev.db\n",
+            id="bom_on_first_line",
+            marks=pytest.mark.skipif(
+                _dotenv_strips_bom(),
+                reason="python-dotenv が BOM を外して読むので、1 行目のキーも効く",
+            ),
+        ),
     ],
 )
 def test_operation_stops_when_env_file_does_not_set_db_path(repo, capsys, dev_env, operation):
