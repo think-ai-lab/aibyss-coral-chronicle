@@ -23,6 +23,13 @@ dev = [
     "httpx>=0.27",
 ]
 
+[tool.uv]
+# 公開から 7 日たっていない版は、lock を作り直すときの対象にしない。
+# WHY: 乗っ取られた版は、多くが数日のうちに見つかって取り下げられる。
+#      急ぎで新しい版が要るときは、理由を添えて下の形で除き、7 日たったら外す。
+#      exclude-newer-package = { <名前> = false }   # 理由と、外してよくなる日
+exclude-newer = "7 days"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
