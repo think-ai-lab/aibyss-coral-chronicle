@@ -46,6 +46,8 @@ uv sync
 uv sync --extra dev
 ```
 
+**新しい版は 7 日待つ**: `pyproject.toml` の `[tool.uv]` の `exclude-newer` で、公開から 7 日たっていない版は lock に入れない（乗っ取られた版は、多くが数日のうちに取り下げられるため）。急ぎで要るときは、同じ欄に `exclude-newer-package = { <名前> = false }` を理由のコメントつきで足し、7 日たったら外す。
+
 ### 環境変数
 
 ```bash
@@ -284,6 +286,8 @@ docker compose --profile test rm -sf redis-test
 ```
 
 `test_run_scripts.py` はスクリプトの写しを `pwsh` で流す（一時ディレクトリの中で、uv は呼び出しを記録するだけの偽物なので、実の env ファイルは読まず C2 も起動しない）。このぶん全体で 1 分弱かかる。`pwsh` がなければその場面は skip する。
+
+GitHub では、`main` と `ci/` で始まる枝への push、pull request、手動の実行で、`.github/workflows/ci.yml` が Windows で `uv lock --check` と pytest を流す（`aibyss-workspace` は既定の枝を隣に置く）。Redis の統合テストは GitHub では流れず skip になるので、手元の `check-all.ps1` で流す。
 
 テスト内訳:
 
