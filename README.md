@@ -13,7 +13,7 @@ append-only RAW store に保存し、タイムライン取得・意味検索 (se
 > - Sprint Axis C: sqlite-vec + voyage-4-large による意味検索 (v0.2) 実装済み（モデル切替 .env 対応・ログ改善）
 > - `/health`: consumer が記録を続けているかを返す稼働確認を実装済み
 > - `bus`: Redis の切断や group の消失から自動で戻り、保存に失敗した分は ack せずに読み直す（P3）
-> - テスト: **406 件**（うち実の Redis を使う統合テスト 10 件は、`REDIS_TEST_URL` がないと skip）
+> - テスト: **433 件**（うち実の Redis を使う統合テスト 10 件は、`REDIS_TEST_URL` がないと skip）
 
 関連リポジトリ: [L2 = aibyss-lab-lounge](https://github.com/think-ai-lab/aibyss-lab-lounge)（会話ランタイム / 発行元）・[V2 = aibyss-nautilus-v2](https://github.com/think-ai-lab/aibyss-nautilus-v2)（HUD）・[aibyss-workspace](https://github.com/think-ai-lab/aibyss-workspace)（港 / 共通スキーマ）。
 
@@ -271,7 +271,7 @@ dev のつもりの操作で本番を書き換えず、本番のつもりの操�
 
 ```bash
 uv run pytest -v
-# 396 passed, 10 skipped (2026-11-14 時点。skip は redis-test を使う統合テスト)
+# 420 passed, 13 skipped (2026-12-25 時点。skip は redis-test を使う統合テスト 10 件と、BOM の場面の 3 件)
 ```
 
 統合テスト（`tests/test_bus_integration.py`）は、テスト専用の Redis（aibyss-workspace の compose の `redis-test`、127.0.0.1:16379）でだけ流れる。aibyss-workspace の `scripts/check-all.ps1` は、起動から片付けまでを自動で行う。手で流すときは次のとおり（宛先が 127.0.0.1:16379 でなければ、テストは失敗にして止まる。本番の Redis へ CLIENT KILL などを向けないため）。
@@ -294,7 +294,7 @@ GitHub では、`main` と `ci/` で始まる枝への push、pull request、手
 | ファイル | テスト数 | 内容 |
 |---------|-------:|------|
 | test_api.py | 59 | HTTP エンドポイント (POST/GET + semantic/LIKE fallback + /health) + 起動時のスキーマと書き込みの確認 + 終了処理 |
-| test_bus.py | 29 | Redis Consumer + embedding enqueue hook + consumer が進んだ時刻 + append_event の連続失敗 + ack の方針と consumer 名 |
+| test_bus.py | 56 | Redis Consumer + embedding enqueue hook + consumer が進んだ時刻 + append_event の連続失敗 + ack の方針と consumer 名 |
 | test_bus_integration.py | 10 | 実の Redis（redis-test）での障害からの復帰（Redis 不在、XACK 失敗、ack 前の再起動、保存失敗の再試行と順番、DB 全体の故障、毒の隔離、group の消失、接続断）。`REDIS_TEST_URL` がなければ skip |
 | test_c2_db.py | 170 | c2_db CLI (backup / restore / delete の止まり方、実物の形の DB、`--from` の確認、C2 が動いているとき、同じファイルの別名、env loaded の表示、docstring の例) |
 | test_db.py | 29 | SQLite 操作 + embeddings + semantic 検索 + dim 動的解決 |
